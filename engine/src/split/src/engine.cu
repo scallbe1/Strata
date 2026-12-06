@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "embedding_rows.hpp"
 #include "peer_probe.hpp"
 #include "pf_pick.hpp"
 
@@ -853,6 +854,10 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
                 const int h = (n - 2) * 8 + gi;
                 const uint64_t r = mixed % m_.ple_vocab[h] + m_.ple_off[h];
                 const uint8_t* src = pt.data + r * prb;
+                if (pt.type == T_I8) {
+                    decode_fp8_row(src, PLE_DIM, m_.ple_fp8_scale, &ple[(size_t) t * N + h * PLE_DIM]);
+                    continue;
+                }
                 for (int b = 0; b < PLE_DIM / 32; ++b) {
                     float* dst = &ple[(size_t) t * N + h * PLE_DIM + b * 32];
                     uint16_t dh;
