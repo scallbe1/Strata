@@ -32,6 +32,18 @@ class PackedQ8(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(size=4*self.blob-1)
 
+    def test_legacy_v3_actual_q8_index(self):
+        blob = 5222400
+        layer_stride = 2673868800
+        total = 128345702400
+        header = "# strata native experts v3: layer gu_type d_type offset blob_bytes"
+        index = header + "\n" + "\n".join(f"{l} 8 8 {l*layer_stride} {blob}" for l in range(48))
+        layout = _parse_layout(index, total, layers=48, experts=512, hidden=2560, ff=640)
+        self.assertEqual(layout.span(47, 511, "down"), (total - 1740800, 1740800))
+        for invalid in (index.replace("v3:", "v4:"), index.replace("0 8 8 0 5222400", "0 8 8 0 5222400 0")):
+            with self.assertRaises(ValueError):
+                _parse_layout(invalid, total, layers=48, experts=512, hidden=2560, ff=640)
+
     def test_checked_access(self):
         layout = self.parse()
         with self.assertRaises(IndexError):
