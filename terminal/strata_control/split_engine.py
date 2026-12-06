@@ -269,6 +269,12 @@ def scan_packed_model(dense: str, pack: str, embd: str, ple: str) -> ModelFacts:
     d = scan_model(dense)
     if d.routed_types:
         raise ValueError("packed dense file also has routed experts")
+    # Only the shared router vector may be BF16/F16: the C++ loader widens
+    # it to float32 exactly. The shared gate/up/down matrices must remain Q8.
+    for t in GGUFFile(dense).tensors:
+        if "shexp" in t.name and t.name.endswith(".weight") and t.type_name in {"BF16", "F16"}:
+            if not t.name.endswith(".ffn_gate_inp_shexp.weight"):
+                raise ValueError(f"packed Q8 shared matrix {t.name} is {t.type_name}, not Q8_0")
     def sidecar(path, name, dtype, width):
         g = GGUFFile(path)
         if len(g.tensors) != 1:
@@ -356,8 +362,9 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
     if model.embd_type not in ({"BF16"} if packed else readable):
         why.append(f"the token embeddings are {model.embd_type}, it needs Q8_0" if not converts else
                    f"the token embeddings are {model.embd_type}, which it cannot convert to Q8_0")
-    if model.shexp_types and not set(model.shexp_types) - {"F32"} <= readable:   # the router gate vector beside the shared expert is F32
-        why.append("the shared expert is " + "/".join(sorted(set(model.shexp_types) - readable - {"F32"})) + ", which it cannot read" + ("" if converts else " (it needs Q8_0)"))
+    shared_float = {"F32", "BF16", "F16"} if packed else {"F32"}
+    if model.shexp_types and not set(model.shexp_types) - shared_float <= readable:   # the router gate vector beside the shared expert is F32
+        why.append("the shared expert is " + "/".join(sorted(set(model.shexp_types) - readable - shared_float)) + ", which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.output_type is not None and model.output_type not in readable:
         why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.ple_type is not None and model.ple_type not in ({"F8_E4M3"} if packed else PLE_TYPES):
