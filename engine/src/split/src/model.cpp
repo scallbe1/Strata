@@ -1525,7 +1525,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                           how == Load::HOLD || !resident.empty());
             } catch (const std::exception& e) {
                 errs[c] = e.what();
-                st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+                st.abort("card " + std::to_string(c) + ": " + e.what());  // preserve first loader failure for other cards
             }
         });
     for (auto& t : th) t.join();
