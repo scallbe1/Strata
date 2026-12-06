@@ -118,6 +118,7 @@ class ModelFacts:
     experts: int
     ple_type: str | None = "IQ4_NL"     # per_layer_token_embd.weight
     output_type: str | None = "Q8_0"    # output.weight
+    packed_q8: bool = False
 
 
 @dataclasses.dataclass
@@ -234,6 +235,57 @@ def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     return ModelFacts(routed_types, routed_bytes, embd_type, shexp, embd_ram, layers, experts, ple_type, output_type)
 
 
+def packed_inputs(args: list) -> tuple[str, str, str, str] | None:
+    """The native pack's required companions, or None for a unified GGUF."""
+    dense = _flag(args, "--native-dense-gguf")
+    if not dense:
+        return None
+    paths = (dense, _flag(args, "--pack"), _flag(args, "--embd-gguf"), _flag(args, "--ple-gguf"))
+    if any(not p or not pathlib.Path(p).is_absolute() for p in paths):
+        raise ValueError("packed Q8 requires absolute dense, pack, BF16 and FP8 paths")
+    return paths
+
+
+def scan_packed_model(dense: str, pack: str, embd: str, ple: str) -> ModelFacts:
+    """Read headers and validate the raw expert index; never load/convert model data."""
+    import math
+    from tools.gguf_reader import GGUFFile
+    from tools.split_q8_pack import inspect_q8_pack
+    layout = inspect_q8_pack(pack)
+    d = scan_model(dense)
+    if d.routed_types:
+        raise ValueError("packed dense file also has routed experts")
+    def sidecar(path, name, dtype, width):
+        g = GGUFFile(path)
+        if len(g.tensors) != 1:
+            raise ValueError("expected exactly one sidecar tensor")
+        t = g.tensors[0]
+        b = t.expected_bytes()
+        if (t.name != name or t.type_name != dtype or len(t.shape) != 2 or t.shape[0] != width
+                or t.shape[1] <= 0 or not b or g.data_start + t.offset + b > pathlib.Path(path).stat().st_size):
+            raise ValueError("invalid embedding sidecar geometry")
+        return g, b
+    _, eb = sidecar(embd, "token_embd.weight", "BF16", 2560)
+    pg, pb = sidecar(ple, "per_layer_token_embd.weight", "I8", 160)
+    scale = pg.metadata.get("strata.ple.scale")
+    if (pg.metadata.get("strata.ple.format") != "f8_e4m3" or
+            not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0):
+        raise ValueError("missing or invalid FP8 PLE scale")
+    return dataclasses.replace(d, routed_types={"Q8_0": LAYERS * 3}, routed_bytes=layout.total_bytes,
+                               embd_type="BF16", ple_type="F8_E4M3", embd_ram_bytes=d.embd_ram_bytes + eb + pb,
+                               layers=LAYERS, experts=EXPERTS, packed_q8=True)
+
+
+def exe_takes_packed_q8(exe: str) -> bool:
+    """Older packaged binaries must not silently ignore sidecar settings."""
+    import mmap
+    try:
+        with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return all(data.find(flag) >= 0 for flag in (b"FNX_Q8_PACK", b"FNX_EMBD_GGUF", b"FNX_PLE_GGUF"))
+    except (OSError, ValueError):
+        return False
+
+
 def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: float, ram_available_gib: float, model: ModelFacts,
            context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, hybrid: bool = False) -> Decision:
     """Whether the all-cards split engine runs this launch, with plain reasons when not."""
@@ -286,17 +338,20 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append("the model's routed experts use " + "/".join(bad) + ", which it does not read")
     converts = bool(CONVERT_TRIGGERS & set(model.routed_types))       # the loader then converts the dense tensors it does not read
     readable = CONVERTED_FROM if converts else {"Q8_0"}
-    if model.embd_type not in readable:
+    packed = hybrid and model.packed_q8
+    if model.embd_type not in ({"BF16"} if packed else readable):
         why.append(f"the token embeddings are {model.embd_type}, it needs Q8_0" if not converts else
                    f"the token embeddings are {model.embd_type}, which it cannot convert to Q8_0")
     if model.shexp_types and not set(model.shexp_types) - {"F32"} <= readable:   # the router gate vector beside the shared expert is F32
         why.append("the shared expert is " + "/".join(sorted(set(model.shexp_types) - readable - {"F32"})) + ", which it cannot read" + ("" if converts else " (it needs Q8_0)"))
     if model.output_type is not None and model.output_type not in readable:
         why.append(f"the output head is {model.output_type}, which it cannot read" + ("" if converts else " (it needs Q8_0)"))
-    if model.ple_type is not None and model.ple_type not in PLE_TYPES:
+    if model.ple_type is not None and model.ple_type not in ({"F8_E4M3"} if packed else PLE_TYPES):
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
     if (model.layers, model.experts) != (LAYERS, EXPERTS):
         why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
+    if model.packed_q8 and not packed:
+        why.append("packed Q8 requires explicit hybrid split")
     plan = None
     if hybrid:
         if system != "linux" or n != 4 or any(c.vendor != "nvidia" or c.cc != 86 for c in cards):
@@ -580,9 +635,16 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
         cards = (probe or probe_cards)(indexes) if system in ("linux", "windows", "win32") else []
         total, avail = (ram or ram_gib)()
         model = ASSUMED_MODEL
-        if native and os.path.isfile(native):
-            model = (scan or scan_model)(native)
         hybrid = hybrid_requested(cfg, m)
+        args = [str(a) for a in cfg.get("args") or []]
+        packed = packed_inputs(args)
+        if packed:
+            if not hybrid or chosen == "dflash2":
+                return False
+            native = packed[0]
+            model = scan_packed_model(*packed)
+        elif native and os.path.isfile(native):
+            model = (scan or scan_model)(native)
         if hybrid and (not native or not os.path.isfile(native) or not hybrid_profile_ready(cfg)):
             return False
         experimental_ok = m == "on" and bool(cards) and cards[0].vendor == "amd"
@@ -592,7 +654,8 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
             return False
         if exe_for_cards is not None:
             amd = cards[0].vendor == "amd"
-            if not (exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)):
+            exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
+            if not exe or (packed and not exe_takes_packed_q8(exe)):
                 return False
         return True
     except Exception:                                        # noqa: BLE001 - a question asked early is never a reason to stop a launch
@@ -659,6 +722,15 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     system = system or ("linux" if sys.platform.startswith("linux") else "windows" if sys.platform == "win32" else sys.platform)
     args = [str(a) for a in cfg.get("args") or []]
     native = _flag(args, "--native")
+    hybrid = hybrid_requested(cfg, mode_)
+    try:
+        packed = packed_inputs(args)
+    except ValueError as e:
+        return Decision(False, [str(e)])
+    if packed:
+        if not hybrid:
+            return Decision(False, ["packed Q8 requires explicit hybrid split"])
+        native = packed[0]
     if not native:
         return Decision(False, ["this model is not a single GGUF file set"])
     # choices the split engine does not honour: the normal layer split keeps them
@@ -672,6 +744,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return Decision(False, ["DFlash2 drafting was chosen, which the all-cards split engine does not run"])
     if chosen == "off":
         return Decision(False, ["drafting is off, and the all-cards split engine needs the draft layer"])
+    if packed and chosen == "dflash2":
+        return Decision(False, ["packed Q8 hybrid currently requires MTP"])
     if cfg.get("user_args") or cfg.get("replicas"):
         return Decision(False, ["this run config has engine arguments of its own or replicas, which the all-cards split engine does not take"])
     kv = _flag(args, "--kv")
@@ -682,12 +756,11 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     cards = (probe or probe_cards)(indexes) if system in ("linux", "windows", "win32") else []
     total, avail = (ram or ram_gib)()
     try:
-        model = (scan or scan_model)(native)
+        model = scan_packed_model(*packed) if packed else (scan or scan_model)(native)
     except Exception as e:                                   # noqa: BLE001 - a file it cannot read is a reason, not a failed start
         return Decision(False, [f"the model file could not be read ({type(e).__name__})"])
     context = int(_flag(args, "--max-context") or 8192)
     # an AMD architecture nobody has run (gfx1100..1103, gfx1200) starts only on the person's explicit "on", with the engine's own self-test as the guard
-    hybrid = hybrid_requested(cfg, mode_)
     if hybrid and not hybrid_profile_ready(cfg):
         return Decision(False, ["hybrid split requires an absolute FNX_EXPERT_PROFILE with 49152 uint32 tallies"], len(cards))
     experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
@@ -703,6 +776,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
     if not exe:
         return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+    if packed and not exe_takes_packed_q8(exe):
+        return Decision(False, ["split engine binary lacks native Q8 sidecar support"], d.cards)
     df2_pack = None
     mtp = _flag(args, "--mtp")
     if chosen == "dflash2":                                  # (mode "on"): the drafter is DFlash2's pack, the MTP layer is not loaded and not needed
@@ -725,6 +800,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     lanes = int(cfg.get("parallel") or _flag(args, "--batch") or (AMD_DEFAULT_LANES if amd else DEFAULT_LANES))
     new = split_config(cfg, d, exe=exe, native=native, mtp_dir=mtp, draft_vocab=vocab, context=context, lanes=lanes,
                        vision=bool(cfg.get("vision")) or "--vision" in args, dflash2_pack=df2_pack)
+    if packed:
+        new["env"].update(dict(zip(("FNX_Q8_PACK", "FNX_EMBD_GGUF", "FNX_PLE_GGUF"), packed[1:])))
     cfg.clear()
     cfg.update(new)
     return d
