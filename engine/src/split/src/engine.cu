@@ -86,7 +86,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         if (env_int("FNX_HYBRID_LONG_CONTEXT", 0) != 1 || NCARD != 4 || lanes != 1 ||
             max_ctx <= 131072 || max_ctx > 262144 || m.arena || !kv_q8() || !pf_mib)
             throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: requires four cards, one lane, int8 KV, no arena and 4096 x 2 or 4096 x 4 prefill");
-        // The four-pass budget is deliberately conservative until measured on hardware.
+        // The four-pass budget includes measured workspace plus an allowance.
         // Keep expert staging at or below the tested allocation for the experimental path.
         if (guard_pass == 4 && (env_int("FNX_PF_STAGE_MIB", 384) > 384 || env_flag("FNX_PF_MOE_Q8")))
             throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: 4096 x 4 requires staging <= 384 MiB and default MoE arithmetic");

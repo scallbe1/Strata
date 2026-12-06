@@ -30,11 +30,12 @@ inline PfPick pf_pick(size_t free_min, size_t margin) {
 
 // The experimental four-card long-context path has a larger measured
 // workspace than the two-card picker. Keep the validated 4096x2 guard
-// unchanged; for 4096x4 budget the observed 1475 MiB plus 1024 MiB for
-// the two extra chunks and uncertainty, before the engine's separate margin.
+// unchanged. On four RTX 3090s, 4096x4 measured 1955 MiB per card
+// (480 MiB above 4096x2). Budget that measurement plus 128 MiB here,
+// before the engine's separate 512 MiB allowance and 2000 MiB margin.
 // Zero means an unsupported geometry, not an allocation budget.
 inline constexpr size_t hybrid_long_context_pf_mib(long long rows, long long pass) {
-    return rows == 4096 ? (pass == 2 ? 1112 : pass == 4 ? 2499 : 0) : 0;
+    return rows == 4096 ? (pass == 2 ? 1112 : pass == 4 ? 2083 : 0) : 0;
 }
 
 // the bytes the arena's pool will still take on a card: 0 without the arena or without an arena pool

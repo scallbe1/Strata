@@ -31,7 +31,7 @@ int main() {
     // Long-context experimental pass size: strict geometry gate, preserve the
     // validated two-chunk budget and require extra headroom for four chunks.
     check(fnx::hybrid_long_context_pf_mib(4096, 2) == 1112, "hybrid two chunks unchanged");
-    check(fnx::hybrid_long_context_pf_mib(4096, 4) == 2499, "hybrid four chunks conservative budget");
+    check(fnx::hybrid_long_context_pf_mib(4096, 4) == 2083, "hybrid four chunks measured budget plus margin");
     check(fnx::hybrid_long_context_pf_mib(8192, 2) == 0, "hybrid unvalidated rows rejected");
     check(fnx::hybrid_long_context_pf_mib(4096, 3) == 0, "hybrid unvalidated pass rejected");
 
