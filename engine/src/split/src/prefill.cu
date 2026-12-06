@@ -101,7 +101,7 @@ constexpr int HCB_THREADS = 256, HCB_PER = N / HCB_THREADS;
 static_assert(N % HCB_THREADS == 0, "stream elements per thread");
 __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
                                                           const float* __restrict__ wn, float* __restrict__ rs, __half* __restrict__ xh,
-                                                          float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out) {
+                                                          float eps, const uint16_t* __restrict__ w_inj, float* __restrict__ inject_out, float* __restrict__ xf) {
     const int t = blockIdx.x, i0 = threadIdx.x;
     __shared__ float sh[32];
     __shared__ float shi[HC][HCB_THREADS / 32];
@@ -127,7 +127,8 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
         for (int k = 0; k < HCB_PER; ++k) {
             const int i = i0 + k * HCB_THREADS;
             const float xn = v[k] * wn[c * N + i] * r_s;
-            xh[(size_t) t * D + c * N + i] = __float2half(xn);
+            if (xf) xf[(size_t) t * D + c * N + i] = xn;
+            else xh[(size_t) t * D + c * N + i] = __float2half(xn);
             if (w_inj)
 #pragma unroll
                 for (int r = 0; r < HC; ++r) acc[r] = fmaf(__uint_as_float((unsigned) w_inj[(size_t) r * D + c * N + i] << 16), xn, acc[r]);
@@ -151,6 +152,9 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
 // lo = silu(down / HC) as f16
 __global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restrict__ lo) {
     for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = __float2half(pf_silu(down[e] / (float) HC));
+}
+__global__ void k_hcb_lo32(float* lo, int n) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = pf_silu(lo[e] / (float) HC);
 }
 // per row t: mixed[t][i] = mean_c xn_c[i] * sigmoid(up_c[i]), then (with w_inj: bf16 rows of D) inject[t][r] =
 // w_inj[r] . xn[t]: warps 4 r .. 4 r + 3 take a quarter of D each, their sums added in order. xn = R wn rs,
@@ -480,7 +484,7 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
 }
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
-    if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+    if (!w.q || !w.d) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
     const int slice = (int) std::min<size_t>(rows, PF_WH / cols / 128 * 128);   // whole 128-row tiles
@@ -490,8 +494,23 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
         pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
     }
 }
-// the same from x (f32, C rows of cols), converted into p.xh first
+// Original BF16, widened exactly into the existing weight staging buffer. FP32 activations and accumulation.
+void pf_bf16_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+    if (!w.native_bf16() || cols <= 0 || (size_t) cols > PF_WH / 2)
+        throw std::runtime_error("prefill: invalid BF16 projection storage");
+    const int slice = (int) std::min<size_t>(rows, PF_WH / 2 / cols);
+    float* stage = reinterpret_cast<float*>(p.wh);
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(w.q);
+    const float one = 1.f, zero = 0.f;
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        k_bf16_f32<<<grid_for((size_t) nr * cols), 256, 0, s>>>(src + (size_t) r0 * cols, (size_t) nr * cols, stage);
+        ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, C, cols, &one, stage, cols, x, cols, &zero, out + r0, ldo), "BF16 sgemm");
+    }
+}
+// the same from x (f32, C rows of cols), converted into p.xh first for Q8
 void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+    if (w.native_bf16()) { pf_bf16_dense(p, w, rows, cols, x, C, out, ldo, s); return; }
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
 }
@@ -623,7 +642,15 @@ void pf_lt_calibrate(Engine::Pf& p, cudaStream_t s) {
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                 const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s, __half* mixh = nullptr) {
-    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
+    if (w_down.native_bf16() != w_up.native_bf16() || !w_down.q || !w_up.q)
+        throw std::runtime_error("prefill: incompatible HC projection storage");
+    if (w_down.native_bf16()) {
+        k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject, p.up32);
+        pf_bf16_dense(p, w_down, LR, D, p.up32, C, p.lo32, LR, s);
+        k_hcb_lo32<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR);
+        pf_bf16_dense(p, w_up, D, LR, p.lo32, C, p.up32, D, s);
+    } else {
+    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject, nullptr);   // the inject rows here
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
 #if !FNX_HIP
     if (!(p.down_lt && !p.f16acc && pf_down_lt(p, p.wh, p.xh, C, p.lo32, s)))
@@ -641,6 +668,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
         const float one = 1.0f, zero = 0.0f;
         ckb(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, D, C, LR, &one, p.wh, CUDA_R_16F, LR, p.lo16, CUDA_R_16F, LR, &zero, p.up32,
                          CUDA_R_32F, D, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gemm (hc up)");
+    }
     }
     k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, mixh ? mixh : p.xh, nullptr, nullptr);   // prep made the inject rows
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's

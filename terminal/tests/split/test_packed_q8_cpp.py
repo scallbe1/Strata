@@ -41,3 +41,28 @@ int main() {
             subprocess.run(["g++", "-std=c++17", "-DFNX_27B=0", "-I", str(SRC), str(p/"test.cpp"),
                             str(SRC/"gguf.cpp"), "-pthread", "-o", str(p/"test")], check=True)
             subprocess.run([str(p/"test")], check=True)
+
+    def test_native_bf16_projection_storage_abi(self):
+        code = r'''
+#include "model.hpp"
+#include <cassert>
+#include <type_traits>
+int main() {
+    using fnx::Q8S;
+    static_assert(sizeof(Q8S) == 2 * sizeof(void*));
+    static_assert(std::is_trivially_copyable<Q8S>::value);
+    int8_t q = 0;
+    uint16_t d = 0x3f80;  // BF16 1.0
+    assert(!Q8S{}.native_bf16());
+    assert(!(Q8S{&q, &d}.native_bf16()));
+    Q8S native{reinterpret_cast<int8_t*>(&d), nullptr};
+    assert(native.native_bf16());
+    assert(*reinterpret_cast<uint16_t*>(native.q) == 0x3f80);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp)
+            (p / "test.cpp").write_text(code)
+            subprocess.run(["g++", "-std=c++17", "-DFNX_27B=0", "-DFNX_NCARD=4", "-I", str(SRC),
+                            str(p / "test.cpp"), "-o", str(p / "test")], check=True)
+            subprocess.run([str(p / "test")], check=True)

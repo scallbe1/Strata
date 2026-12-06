@@ -55,6 +55,47 @@ __device__ __forceinline__ float rprime(const HcArgs& a, int t, int c, int i) {
     return r;
 }
 
+// Native BF16 path: keep weights exact and all activations in FP32.
+__global__ void k_native_bf16_gemv(const uint16_t* W, const float* x, float* y, int rows, int cols) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= rows) return;
+    const uint16_t* w = W + (size_t) row * cols;
+    const float* xt = x + (size_t) t * cols;
+    float v = 0.f;
+    for (int i = lane; i < cols; i += 32) v = fmaf(bf(w[i]), xt[i], v);
+    v = wsum(v);
+    if (lane == 0) y[(size_t) t * rows + row] = v;
+}
+__global__ void k_native_hc_prep(float* R, const float* bo, const float* inj, const float* wn, float eps, float* xn) {
+    const int t = blockIdx.x, c = blockIdx.y;
+    float* r = R + (size_t) t * D + c * N;
+    const float gate = bo ? 2.f * sigm(inj[t * HC + c] / (float) HC) : 0.f;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float v = r[i];
+        if (bo) { v = fmaf(bo[(size_t) t * N + i], gate, v); r[i] = v; }
+        ss += v * v;
+    }
+    __shared__ float sh[32];
+    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x)
+        xn[(size_t) t * D + c * N + i] = r[i] * wn[c * N + i] * rs;
+}
+__global__ void k_native_hc_lo(float* lo, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) lo[i] = silu_(lo[i] / (float) HC);
+}
+__global__ void k_native_hc_mix(const float* xn, const float* up, float* mixed) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    float m = 0.f;
+    for (int c = 0; c < HC; ++c) {
+        const size_t j = (size_t) t * D + c * N + i;
+        m += xn[j] * sigm(up[j]);
+    }
+    mixed[(size_t) t * N + i] = m / (float) HC;
+}
+
 // 8 int8 weights (uint2) . 8 int8 activations (two ints)
 __device__ __forceinline__ int dot8i(const uint2 w, const int2 x) { return __dp4a((int) w.y, x.y, __dp4a((int) w.x, x.x, 0)); }
 

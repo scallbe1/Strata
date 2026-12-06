@@ -60,6 +60,8 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 // hc_blocks()) that needs every one of them resident: nothing else may run beside it. err: bit 4 set when its barrier
 // timed out.
 size_t hc_scratch_floats(int T);
+// Original BF16 row-major weights, FP32 activations/accumulator/output.
+void bf16_gemv(const uint16_t* W, const float* x, float* out, int rows, int cols, int T, void* st);
 int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs them on one block per SM
 // sizes the read's grid to the current card (before its first hc_read or hc_preset_barrier) and zeroes the barrier
 // counter of scratch, the card's one hc scratch (the counter counts in generations of the grid it ran with); returns the

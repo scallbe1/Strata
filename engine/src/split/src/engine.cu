@@ -1026,8 +1026,13 @@ void Engine::enqueue(int T, bool dumps) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                auto ple_project = [&](const DW& weight, float* out) {
+                    if (weight.s.native_bf16())
+                        bf16_gemv(reinterpret_cast<const uint16_t*>(weight.s.q), b.ple_emb, out, weight.n_out, weight.n_in, T, b.st);
+                    else dense(weight, b.xq, out, b, T);
+                };
+                ple_project(w.ple_key, b.ple_key);
+                ple_project(w.ple_value, b.ple_val);
                 ple_post(b.R, b.ple_key, b.ple_val, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv, w.ple_conv,
                          b.ple_hist, b.ple_hsnap, T, eps, b.st, b.ple_key + (size_t) MAXT * D);
             }
@@ -1096,8 +1101,13 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                auto ple_project = [&](const DW& weight, float* out) {
+                    if (weight.s.native_bf16())
+                        bf16_gemv(reinterpret_cast<const uint16_t*>(weight.s.q), b.ple_emb, out, weight.n_out, weight.n_in, T, b.st);
+                    else dense(weight, b.xq, out, b, T);
+                };
+                ple_project(w.ple_key, b.ple_key);
+                ple_project(w.ple_value, b.ple_val);
                 for (int r = 0; r < T; ++r)   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     ple_post(b.R + (size_t) r * D, b.ple_key + (size_t) r * D, b.ple_val + (size_t) r * N, w.ple_norm_key, w.ple_norm_query,
                              w.ple_norm_conv, w.ple_conv, b.lanes[(size_t) lanes[r]].ple_hist, b.ple_hsnap, 1, eps, b.st,
@@ -1175,8 +1185,13 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 hc_write(b.R, b.bo_f, b.inj_f, T, b.st);
                 apply = false;
                 quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-                dense(w.ple_key, b.xq, b.ple_key, b, T);
-                dense(w.ple_value, b.xq, b.ple_val, b, T);
+                auto ple_project = [&](const DW& weight, float* out) {
+                    if (weight.s.native_bf16())
+                        bf16_gemv(reinterpret_cast<const uint16_t*>(weight.s.q), b.ple_emb, out, weight.n_out, weight.n_in, T, b.st);
+                    else dense(weight, b.xq, out, b, T);
+                };
+                ple_project(w.ple_key, b.ple_key);
+                ple_project(w.ple_value, b.ple_val);
                 for (int i = 0; i < nl; ++i) {   // gated and normed rows past every key row (ple_key holds 3 MAXT rows)
                     const size_t r = (size_t) sg.r0[(size_t) i];
                     ple_post(b.R + r * D, b.ple_key + r * D, b.ple_val + r * N, w.ple_norm_key, w.ple_norm_query, w.ple_norm_conv,

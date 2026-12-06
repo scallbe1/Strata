@@ -1137,7 +1137,15 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
 
 #endif
 #if FNX_KPART == 3
-size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
+size_t hc_scratch_floats(int T) {
+    const size_t q8 = (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32;
+    const size_t native = (size_t) T * (2 * D + LR);
+    return std::max(q8, native) + 1;  // final float reserved for Q8 barrier
+}
+void bf16_gemv(const uint16_t* W, const float* x, float* out, int rows, int cols, int T, void* st) {
+    k_native_bf16_gemv<<<dim3((rows + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(W, x, out, rows, cols);
+    ck_launch("bf16_gemv");
+}
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
 // 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
@@ -1193,6 +1201,24 @@ int hc_prepare(float* scratch, int cap) {
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
              const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
              void* q8) {
+    if (w_down.native_bf16() != w_up.native_bf16() || !w_down.q || !w_up.q)
+        throw std::runtime_error("hc_read: incompatible projection storage");
+    if (w_down.native_bf16()) {
+        if (T < 1 || T > MAXT) throw std::runtime_error("hc_read: T out of range");
+        cudaStream_t s = (cudaStream_t) st;
+        float* xn = scratch;
+        float* lo = xn + (size_t) T * D;
+        float* up = lo + (size_t) T * LR;
+        k_native_hc_prep<<<dim3(T, HC), 256, 0, s>>>(R, bo, inj_prev, w_norm, eps, xn);
+        if (w_inj) bf16_gemv(w_inj, xn, inject, HC, D, T, st);
+        bf16_gemv(reinterpret_cast<const uint16_t*>(w_down.q), xn, lo, LR, D, T, st);
+        k_native_hc_lo<<<(T * LR + 255) / 256, 256, 0, s>>>(lo, T * LR);
+        bf16_gemv(reinterpret_cast<const uint16_t*>(w_up.q), lo, up, D, LR, T, st);
+        k_native_hc_mix<<<dim3((N + 255) / 256, T), 256, 0, s>>>(xn, up, mixed);
+        ck_launch("native BF16 hc_read");
+        if (q8) quantize_q8_1(mixed, q8, N, T, st);
+        return;
+    }
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;

@@ -74,6 +74,8 @@ inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 struct Q8S {
     int8_t* q = nullptr;
     uint16_t* d = nullptr;
+    // HC and PLE only: q points to original BF16 words when d is null.
+    bool native_bf16() const { return q != nullptr && d == nullptr; }
 };
 
 // device weight slice: raw ggml blocks, row-major over output rows

@@ -474,10 +474,14 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // a whole Q8_0 tensor as int8 values and f16 scales
+    // HC projections: keep original BF16 words; Q8_0 uses int8 values and f16 scales.
     Q8S q8split(const Tensor& t) {
-        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
         const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        if (t.type == T_BF16) {
+            if (t.nbytes != n * 2) throw std::runtime_error(t.name + ": invalid BF16 byte count");
+            return {reinterpret_cast<int8_t*>(put<uint16_t>(t.data, t.nbytes)), nullptr};
+        }
+        if (t.type != T_Q8_0 || n % 32) throw std::runtime_error(t.name + ": HC needs Q8_0 or BF16");
         std::vector<int8_t> q(n);
         std::vector<uint16_t> d(n / 32);
         for (size_t b = 0; b < n / 32; ++b) {
@@ -870,8 +874,15 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             if (pv.ne[0] != N || pv.ne[1] != N)
                 throw std::runtime_error("fnx: " + pv.name + " is " + std::to_string(pv.ne[0]) + " by " + std::to_string(pv.ne[1]) +
                                          ", not the " + std::to_string(N) + " by " + std::to_string(N) + " its dense into the ple_val rows reads");
-            c.ple_key = up.dense(up.rows(pk, range(0, (int) pk.ne[1])));
-            c.ple_value = up.dense(up.rows(pv, range(0, (int) pv.ne[1])));
+            auto ple_weight = [&](const Tensor& t) {
+                if (t.type != T_BF16) return up.dense(up.rows(t, range(0, (int) t.ne[1])));
+                DW w;
+                w.type = t.type; w.n_in = (int) t.ne[0]; w.n_out = (int) t.ne[1]; w.row_bytes = t.row_bytes();
+                w.s = up.q8split(t);
+                return w;
+            };
+            c.ple_key = ple_weight(pk);
+            c.ple_value = ple_weight(pv);
             c.ple_norm_key = up.f32(L(l, "ple_norm_key.weight"), D);
             c.ple_norm_query = up.f32(L(l, "ple_norm_query.weight"), D);
             c.ple_norm_conv = up.f32(L(l, "ple_norm_conv.weight"), D);

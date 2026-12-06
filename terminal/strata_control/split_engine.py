@@ -187,7 +187,8 @@ def plan_hybrid_memory(cards: list[Card], model: ModelFacts, ram_available_gib: 
         return HybridMemoryPlan(False, 0, 0, 0, ("invalid or unavailable memory facts",))
     # Additional VRAM margin for cache-window slots, allocation rounding and
     # differences from the reference A6000 measurements.
-    overhead = hybrid_gpu_overhead_gib(context)
+    # Original packed HC/PLE BF16 is replicated on every card rather than requantized.
+    overhead = hybrid_gpu_overhead_gib(context) + (1.0 if model.packed_q8 else 0.0)
     room = min(c.room_mib for c in cards) / 1024
     budget = max(0.0, room - overhead)
     total = model.routed_bytes / GIB
