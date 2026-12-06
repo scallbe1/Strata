@@ -66,7 +66,9 @@ def _parse_layout(text: str, file_size: int, *, layers: int, experts: int,
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         cols = line.split()
-        if len(cols) not in (8, 9):
+        # Legacy raw v3 Q8 packs store only the five geometry fields. The
+        # gate/up/down offsets follow directly from the Q8 matrix dimensions.
+        if len(cols) not in ((5, 8, 9) if lines[0].startswith("# strata native experts v3:") else (8, 9)):
             raise ValueError("invalid native expert row")
         layer, gu, dn, offset, size, *_ = map(int, cols[:8])
         if gu != Q8_0 or dn != Q8_0:
