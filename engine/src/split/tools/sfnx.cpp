@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "../src/batch.hpp"
+#include "embedding_rows.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
@@ -1079,6 +1080,7 @@ void load_dflash2(fnx::df2::Bridge& br, const fnx::Model& m, const Args& a) {
     auto embed = [te, &m](int tok, float* o) {
         if (tok < 0 || tok >= m.vocab) throw std::runtime_error("dflash2: embedding of token " + std::to_string(tok));
         const uint8_t* row = te->data + (size_t) tok * te->row_bytes();
+        if (te->type == fnx::T_BF16) { fnx::decode_bf16_row(row, fnx::N, o); return; }
         for (int b = 0; b < fnx::N / 32; ++b) {
             uint16_t dh;
             std::memcpy(&dh, row + b * 34, 2);
