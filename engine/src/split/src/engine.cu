@@ -80,6 +80,24 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // prompt-path memory per card in MiB, measured (FNX_PF_TIMING "prefill buffers on card", the same for both models on 2 cards), and what must stay free beside the K/V pool: the decode buffers,
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
     constexpr size_t PF_MARGIN_MIB = 2000;
+    if (std::getenv("FNX_HYBRID_LONG_CONTEXT")) {
+        if (env_int("FNX_HYBRID_LONG_CONTEXT", 0) != 1 || NCARD != 4 || lanes != 1 ||
+            max_ctx <= 131072 || max_ctx > 262144 || m.arena || !kv_q8() ||
+            env_int("FNX_PF_ROWS", 0) != 4096 || env_int("FNX_PF_PASS", 0) != 2)
+            throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: requires four cards, one lane, int8 KV, no arena and 4096 x 2 prefill");
+        // Actual free bytes after loading weights, before allocating the KV or prompt buffers.
+        // Include the measured 4096x2 prefill workspace and an extra 512 MiB unmeasured margin.
+        for (int card = 0; card < NCARD; ++card) {
+            ck(cudaSetDevice(m.cards[card].dev), "cudaSetDevice");
+            size_t fr = 0, total = 0;
+            ck(cudaMemGetInfo(&fr, &total), "cudaMemGetInfo");
+            const size_t need = (size_t)n_pages * kvp_page(card) * sizeof(uint16_t) +
+                ((PF_MARGIN_MIB + 1112 + 512) << 20) + (size_t)MAXT * (max_ctx / 4) * sizeof(float);
+            if (fr < need) throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: card " + std::to_string(card) +
+                " needs " + std::to_string(need >> 20) + " MiB free after weights, has " + std::to_string(fr >> 20));
+            std::fprintf(stderr, "fnx: long-context guard card %d: %zu MiB free, %zu MiB required\n", card, fr >> 20, need >> 20);
+        }
+    }
     // the prompt path's chunk and pass. NVIDIA default 8192 rows and 4 chunks a pass (owner 11-03); a card whose free VRAM after the weights cannot hold that beside the K/V pool and
     // the rest (UD-Q4_K_XL on 2 x 48 GB keeps ~12 GB) gets the largest of 8192 x 4, 8192 x 2, 4096 x 4, 4096 x 2 that fits. FNX_PF_ROWS / FNX_PF_PASS set by hand are used as given.
     {
