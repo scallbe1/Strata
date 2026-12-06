@@ -58,6 +58,19 @@ AUTO_SPLIT_AMD_CARD_COUNTS: tuple = (4,)
 #: (round 0212) the split beats the layer split on 4 x R9700 with the IQ3_S set: 1 user 187 against 104 tok/s, 8 users 365 against 321 (phaseA-tests/round0212/RESULTS-AMDSPLIT.md).
 AUTO_SPLIT_AMD_EXPERT_TYPES: frozenset = frozenset({"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q2_0", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL"})
 TESTED_CONTEXT = 131072
+HYBRID_MAX_CONTEXT = 262144
+
+
+def hybrid_gpu_overhead_gib(context: int) -> float:
+    # kernels.hpp: 192 positions/page, 13 slots, 48 local rows per card,
+    # 2 K/V heads x 256 and 48 replicated pooled QSA keys x 128 halves.
+    # The int8 pool is sized to the FP16 byte budget, not half its size.
+    page_bytes = 2 * 13 * (2 * 48 * 2 * 256 + 48 * 128)
+    extra_pages = max(0, context // 192 - TESTED_CONTEXT // 192)
+    # Round up and reserve another GiB for unmeasured long-context scratch.
+    import math
+    extra = (math.ceil(extra_pages * page_bytes / GIB) + 1) if extra_pages else 0
+    return CARD_OVERHEAD_GIB + 1.0 + extra
 MAX_CARDS = 4
 LAYERS, EXPERTS = 48, 512          # Qwen3.8-Flash-Next
 EXPERT_TYPES = {"Q4_K", "Q5_K", "Q5_1", "Q8_0", "Q4_0",           # the routed-expert kernels (decode and prompt)
@@ -153,27 +166,28 @@ class HybridMemoryPlan:
     cold_expert_gib: float
     host_required_gib: float
     reasons: tuple[str, ...]
+    gpu_overhead_gib: float = 0.0
 
 
 def plan_hybrid_memory(cards: list[Card], model: ModelFacts, ram_available_gib: float, *,
-                       cache_mib: int = CONVERSATION_CACHE_MIB) -> HybridMemoryPlan:
+                       cache_mib: int = CONVERSATION_CACHE_MIB, context: int = TESTED_CONTEXT) -> HybridMemoryPlan:
     """Size a symmetric expert split using the smallest free device, not total VRAM.
 
     The split expert cache keeps a host copy of *all* routed weights, even hot
     ones. Account for that copy, embeddings, exchange and conversation buffers,
     and OS headroom. Never treat unknown free memory as available in hybrid mode.
-    The overhead estimate is for the tested 128K context, not an allocation probe.
+    The overhead estimate adds FP16-equivalent page growth and a safety reserve beyond 128K; never an allocation guarantee.
     """
     import math
 
     if (len(cards) < 2 or len(cards) > MAX_CARDS or
             any(c.free_mib is None for c in cards) or
             not math.isfinite(ram_available_gib) or ram_available_gib < 0 or
-            model.routed_bytes <= 0 or model.embd_ram_bytes < 0 or cache_mib < 0):
+            model.routed_bytes <= 0 or model.embd_ram_bytes < 0 or cache_mib < 0 or not 0 < context <= HYBRID_MAX_CONTEXT):
         return HybridMemoryPlan(False, 0, 0, 0, ("invalid or unavailable memory facts",))
     # Additional VRAM margin for cache-window slots, allocation rounding and
     # differences from the reference A6000 measurements.
-    overhead = CARD_OVERHEAD_GIB + 1.0
+    overhead = hybrid_gpu_overhead_gib(context)
     room = min(c.room_mib for c in cards) / 1024
     budget = max(0.0, room - overhead)
     total = model.routed_bytes / GIB
@@ -187,7 +201,7 @@ def plan_hybrid_memory(cards: list[Card], model: ModelFacts, ram_available_gib: 
         why.append("no routed expert capacity remains on GPU")
     if ram_available_gib < host:
         why.append(f"hybrid split needs about {host:.1f} GiB available host RAM, including all expert copies")
-    return HybridMemoryPlan(not why, min(budget, total / len(cards)), cold, host, tuple(why))
+    return HybridMemoryPlan(not why, min(budget, total / len(cards)), cold, host, tuple(why), overhead)
 
 
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
@@ -287,7 +301,7 @@ def exe_takes_packed_q8(exe: str) -> bool:
 
 
 def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: float, ram_available_gib: float, model: ModelFacts,
-           context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, hybrid: bool = False) -> Decision:
+           context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, hybrid: bool = False, hybrid_long_context: bool = False) -> Decision:
     """Whether the all-cards split engine runs this launch, with plain reasons when not."""
     if not enabled:
         return Decision(False, ["the all-cards split engine is off (it is opt-in)"])
@@ -356,11 +370,16 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
     if hybrid:
         if system != "linux" or n != 4 or any(c.vendor != "nvidia" or c.cc != 86 for c in cards):
             why.append("hybrid split is experimental on four Linux sm_86 cards only")
-        if context > TESTED_CONTEXT:
-            why.append("hybrid split is limited to 128K until longer-context memory is measured")
+        if context > HYBRID_MAX_CONTEXT or context <= 0:
+            why.append("hybrid split context must be within 1..262144")
+        elif context > TESTED_CONTEXT:
+            if not hybrid_long_context:
+                why.append("hybrid split above 128K requires explicit split_hybrid_long_context=true")
+            else:
+                untested.append("hybrid 262K context")
         if set(model.routed_types) != {"Q8_0"}:
             why.append("hybrid split currently plans Q8_0 routed experts only")
-        plan = plan_hybrid_memory(cards, model, ram_available_gib, cache_mib=cache_mib)
+        plan = plan_hybrid_memory(cards, model, ram_available_gib, cache_mib=cache_mib, context=context)
         why.extend(plan.reasons)
         untested.append("hybrid host expert residency")
     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
@@ -371,7 +390,7 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
     if not hybrid and ram_available_gib < need_ram + RAM_SPARE_GIB:
         why.append(f"there is not enough free RAM (about {need_ram + RAM_SPARE_GIB:.0f} GiB needed, {ram_available_gib:.0f} GiB free)")
     if plan is not None:
-        need_vram = plan.gpu_expert_gib_per_card + CARD_OVERHEAD_GIB + 1.0
+        need_vram = plan.gpu_expert_gib_per_card + plan.gpu_overhead_gib
         need_ram = plan.host_required_gib
     facts = dict(arch="/".join(archs), routed_types=tuple(sorted(model.routed_types)), hybrid=plan)
     if why:
@@ -403,6 +422,10 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
         # Round up, never reduce the cold target below the memory plan.
         cfg["env"]["FNX_EXPERT_RAM_GIB"] = str(math.ceil(decision.hybrid.cold_expert_gib * 1024) / 1024)
         cfg["args"][cfg["args"].index("--batch") + 1] = "1"
+        if context > TESTED_CONTEXT:
+            if base.get("split_hybrid_long_context") is not True:
+                raise ValueError("long context requires explicit opt-in")
+            cfg["env"].update({"FNX_HYBRID_LONG_CONTEXT": "1", "FNX_PF_ROWS": "4096", "FNX_PF_PASS": "2", "FNX_KV8":"1"})
     cfg["split_fallback"] = {k: base[k] for k in ("exe", "args", "env", "layer_split", "replicas", "user_args", "drafting", "cwd") if k in base}
     # The split engine runs the model's own draft layer (the MTP) and nothing else. Saying so in the config ("drafting": "mtp") keeps serve/server.py's
     # drafter step, which resolves Auto to DFlash2 where the engine has it, from adding DFlash2 flags to the split engine's arguments (it would refuse them
@@ -596,6 +619,15 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
 ASSUMED_MODEL = ModelFacts(routed_types={"Q4_K": 1}, routed_bytes=0, embd_type="Q8_0", shexp_types={"Q8_0": 1}, embd_ram_bytes=0, layers=LAYERS, experts=EXPERTS)
 
 
+def exe_takes_hybrid_long(exe) -> bool:
+    import mmap
+    try:
+        with open(exe, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+            return buf.find(b"FNX_HYBRID_LONG_CONTEXT") >= 0
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def hybrid_requested(cfg: dict, mode_: str) -> bool:
     """Only an explicit on + JSON boolean grants the experimental path."""
     return mode_ == "on" and cfg.get("split_hybrid") is True
@@ -649,13 +681,14 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
             return False
         experimental_ok = m == "on" and bool(cards) and cards[0].vendor == "amd"
         d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
-                   allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid)
+                   allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid,
+                   hybrid_long_context=cfg.get("split_hybrid_long_context") is True)
         if not d.use_split or _auto_gates(d, cards, model, chosen, m) is not None:
             return False
         if exe_for_cards is not None:
             amd = cards[0].vendor == "amd"
             exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
-            if not exe or (packed and not exe_takes_packed_q8(exe)):
+            if not exe or (packed and not exe_takes_packed_q8(exe)) or (hybrid and context > TESTED_CONTEXT and not exe_takes_hybrid_long(exe)):
                 return False
         return True
     except Exception:                                        # noqa: BLE001 - a question asked early is never a reason to stop a launch
@@ -765,7 +798,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return Decision(False, ["hybrid split requires an absolute FNX_EXPERT_PROFILE with 49152 uint32 tallies"], len(cards))
     experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
     d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
-               allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid)
+               allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid,
+                   hybrid_long_context=cfg.get("split_hybrid_long_context") is True)
     if not d.use_split:
         return d
     gate = _auto_gates(d, cards, model, chosen, mode_)
@@ -776,6 +810,8 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
     exe = exe_for_cards(d.cards, cards[0].cc, cards[0].arch_name) if amd else exe_for_cards(d.cards, cards[0].cc)
     if not exe:
         return Decision(False, [f"this engine package has no strata-split-{d.cards}" + (f"-{cards[0].arch_name}" if amd else "")], d.cards)
+    if hybrid and context > TESTED_CONTEXT and not exe_takes_hybrid_long(exe):
+        return Decision(False, ["split engine binary lacks the long-context allocation guard"], d.cards)
     if packed and not exe_takes_packed_q8(exe):
         return Decision(False, ["split engine binary lacks native Q8 sidecar support"], d.cards)
     df2_pack = None
