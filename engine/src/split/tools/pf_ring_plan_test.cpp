@@ -194,7 +194,63 @@ static bool simulate(int n, int sums, unsigned seed) {
     return true;
 }
 
+// Model HC4's two parity buffers, ready flags, and per-consumer acknowledgments.
+static bool simulate_hc4(unsigned seed) {
+    constexpr int n = 4, sums = 64;
+    struct Slot { unsigned ready = 0, ack[n] = {}, written = 0; };
+    Slot slot[n][2];
+    unsigned seq[n] = {1,1,1,1};
+    int pc[n] = {};
+    unsigned seen[n] = {};
+    std::mt19937 rng(seed);
+    for (;;) {
+        std::vector<int> ready;
+        bool left = false;
+        for (int g = 0; g < n; ++g) {
+            if (seq[g] > sums) continue;
+            left = true;
+            const unsigned q = seq[g];
+            const int set = q & 1;
+            bool ok = true;
+            if (pc[g] == 0 && q > 2) {
+                for (int d = 0; d < n; ++d)
+                    if (d != g && slot[g][set].ack[d] < q-2) ok = false;
+            } else if (pc[g] >= 1 && pc[g] <= n-1) {
+                const int d = pc[g]-1 >= g ? pc[g] : pc[g]-1;
+                ok = slot[d][set].ready >= q;
+            }
+            if (ok) ready.push_back(g);
+        }
+        if (!left) return true;
+        if (ready.empty()) return false;
+        const int g = ready[rng()%ready.size()];
+        const unsigned q = seq[g];
+        const int set = q & 1;
+        if (pc[g] == 0) {
+            Slot& s = slot[g][set];
+            if (s.written)
+                for (int d = 0; d < n; ++d)
+                    if (d != g && s.ack[d] < s.written) return false;
+            s.written = s.ready = q;
+            seen[g] = 1u << ((g+1)%n);
+        } else {
+            const int d = pc[g]-1 >= g ? pc[g] : pc[g]-1;
+            Slot& s = slot[d][set];
+            if (s.written != q || (seen[g] & (1u << ((d+1)%n)))) return false;
+            seen[g] |= 1u << ((d+1)%n);
+            s.ack[g] = q;
+        }
+        if (++pc[g] == n) {
+            if (seen[g] != 15u) return false;
+            pc[g] = 0;
+            ++seq[g];
+        }
+    }
+}
+
 int main() {
+    for (unsigned seed = 0; seed < 500; ++seed)
+        if (!simulate_hc4(seed)) { fail("HC4 gather protocol failed at seed " + std::to_string(seed)); break; }
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))

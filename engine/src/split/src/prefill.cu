@@ -426,6 +426,13 @@ struct Engine::Pf {
     size_t lt_ws_bytes = 0;
     std::vector<LtShape> lt_shapes;
 #endif
+    // Four-card BF16 HC experiment: publish each owned shard once in pinned
+    // host memory, and wait for all consumers before recycling a parity slot.
+    bool hcs4 = false;
+    float* hg_peer[NCARD][2] = {};
+    unsigned* hg_peer_flags[NCARD][2] = {};
+    float* rg_peer[NCARD][2] = {};
+    unsigned* rg_peer_flags[NCARD] = {};
     bool hcs = false;
     int hcs_mode = 0;                    // FNX_PF_HCSPLIT=1: only passes of whole 4096-row chunks are split (bit-identical to the unsplit path when the calibration found an algorithm); 2: any chunk of 512 rows or more (the last bits differ)
     int hg_pieces = 4;
@@ -723,6 +730,36 @@ void pf_swap_rows(void* Mv, size_t row_bytes, int C, int g, int pieces, const vo
         if (e > a)
             ckc(cudaMemcpyAsync(M + (size_t) a * row_bytes, in + (size_t) (a - pb) * row_bytes, (size_t) (e - a) * row_bytes, cudaMemcpyDefault, s),
                 "swap recv");
+    }
+}
+
+// Four-card all-gather. Each card publishes its own shard, then reads every
+// other shard. flags[0] is ready; flags[1+consumer] is that consumer's ack.
+// The two parity buffers cannot be overwritten until every peer's previous
+// H2D copy from that buffer completed. All sends precede receives.
+void pf_gather_rows4(Engine::Pf& p, void* Mv, size_t row_bytes, int C, int g, bool residual, int set, unsigned seq, cudaStream_t s) {
+    char* M = (char*) Mv;
+    char* out = (char*)(residual ? p.rg_in[set] : p.hg_in[set]);
+    unsigned* flags = residual ? p.rg_flags + set * 8 : p.hg_flags[set];
+    const int own = (g + 1) % NCARD;
+    auto b0 = [&](int part) { return part * C / NCARD; };
+    if (seq > 2)
+        for (int peer = 0; peer < NCARD; ++peer)
+            if (peer != g)
+                cud(cuStreamWaitValue32((CUstream)s, (CUdeviceptr)(flags + 1 + peer), seq - 2, CU_STREAM_WAIT_VALUE_GEQ), "hc4 reuse");
+    const int a = b0(own), z = b0(own + 1);
+    if (z > a)
+        ckc(cudaMemcpyAsync(out, M + (size_t)a * row_bytes, (size_t)(z-a) * row_bytes, cudaMemcpyDefault, s), "hc4 publish");
+    cud(cuStreamWriteValue32((CUstream)s, (CUdeviceptr)flags, seq, 0), "hc4 ready");
+    for (int peer = 0; peer < NCARD; ++peer) {
+        if (peer == g) continue;
+        const char* in = (const char*)(residual ? p.rg_peer[peer][set] : p.hg_peer[peer][set]);
+        unsigned* pf = residual ? p.rg_peer_flags[peer] + set * 8 : p.hg_peer_flags[peer][set];
+        const int part = (peer + 1) % NCARD, lo = b0(part), hi = b0(part+1);
+        cud(cuStreamWaitValue32((CUstream)s, (CUdeviceptr)pf, seq, CU_STREAM_WAIT_VALUE_GEQ), "hc4 wait");
+        if (hi > lo)
+            ckc(cudaMemcpyAsync(M + (size_t)lo * row_bytes, in, (size_t)(hi-lo) * row_bytes, cudaMemcpyDefault, s), "hc4 receive");
+        cud(cuStreamWriteValue32((CUstream)s, (CUdeviceptr)(pf + 1 + g), seq, 0), "hc4 ack");
     }
 }
 
@@ -1118,7 +1155,17 @@ void Engine::prefill_alloc() {
             // FNX_PF_HCSPLIT (NVIDIA, two cards, the copy-engine ring): see Pf
 #if !FNX_HIP
             p->hcs_mode = (int) env_int("FNX_PF_HCSPLIT", 2);   // on by default (mode 2 since owner 11-03; mode 1 is bit-identical to the unsplit path): used only if the calibration finds the algorithm
-            p->hcs = NCARD == 2 && p->overlap && !p->ring_sm && p->hcs_mode != 0;
+            p->hcs4 = NCARD == 4 && env_flag("FNX_PF_HCSPLIT4");
+            if (p->hcs4) {
+                if (!p->overlap || p->ring_sm || p->pass != 4 || pf_c_ != 4096 || p->hcs_mode != 2 ||
+                    env_flag("FNX_PF_HCSPLIT_F16") || env_int("FNX_PF_HCSPLIT_FULL", 0) != 0)
+                    throw std::runtime_error("HC4 requires overlap, 4096x4, mode 2, and f32 row exchange");
+                for (int l = 0; l < NL; ++l)
+                    for (int half = 0; half < 2; ++half)
+                        if (!w.L[l].hc_down[half].native_bf16() || !w.L[l].hc_up[half].native_bf16())
+                            throw std::runtime_error("HC4 requires original BF16 HC projections");
+            }
+            p->hcs = (NCARD == 2 && p->overlap && !p->ring_sm && p->hcs_mode != 0) || p->hcs4;
 #endif
             if (p->hcs) {
                 const long long np = env_int("FNX_PF_HCSPLIT_PIECES", 4);
@@ -1126,7 +1173,7 @@ void Engine::prefill_alloc() {
                 p->hg_pieces = (int) np;
                 p->hf16 = env_int("FNX_PF_HCSPLIT_F16", 0) != 0;
 #if !FNX_HIP
-                if (env_int("FNX_PF_HCSPLIT_LT", 1) != 0) pf_lt_calibrate(*p, b.st);
+                if (!p->hcs4 && env_int("FNX_PF_HCSPLIT_LT", 1) != 0) pf_lt_calibrate(*p, b.st);
 #endif
                 ckc(cudaStreamCreateWithFlags(&p->ag_st, cudaStreamNonBlocking), "swap stream");
                 own_stream(p->ag_st);
@@ -1178,7 +1225,7 @@ void Engine::prefill_alloc() {
         bool all = true, asked = false;
         for (int c = 0; c < NCARD; ++c) {
             asked = asked || pf_[c]->hcs;
-            all = all && pf_[c]->hcs && pf_[c]->down_lt;
+            all = all && pf_[c]->hcs && (pf_[c]->hcs4 || pf_[c]->down_lt);
         }
         for (int c = 0; c < NCARD; ++c) pf_[c]->hcs = all;
         if (asked && !all)
@@ -1217,6 +1264,16 @@ void Engine::prefill_alloc() {
             ckc(cudaMemcpy(p.a2a_peer_flag_d, flags, sizeof flags, cudaMemcpyHostToDevice), "a2a flags");
         }
 #endif
+        if (p.hcs4) {
+            for (int d = 0; d < NCARD; ++d) {
+                for (int k = 0; k < 2; ++k) {
+                    p.hg_peer[d][k] = pf_[d]->hg_in[k];
+                    p.hg_peer_flags[d][k] = pf_[d]->hg_flags[k];
+                    p.rg_peer[d][k] = pf_[d]->rg_in[k];
+                }
+                p.rg_peer_flags[d] = pf_[d]->rg_flags;
+            }
+        }
         if (p.hcs) {
             for (int k = 0; k < 2; ++k) p.nhg_in[k] = n.hg_in[k], p.nhg_flags[k] = n.hg_flags[k];
             for (int k = 0; k < 2; ++k) p.nrg_in[k] = n.rg_in[k];
@@ -1586,7 +1643,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
             const unsigned sq = ++p.hg_seq;
             const int hset = (int) (sq & 1u);
-            if (p.hf16) pf_swap_rows(p.mixhk[j], N * sizeof(__half), C, c, p.hg_pieces, p.hg_in[hset], p.hg_flags[hset], p.nhg_in[hset], p.nhg_flags[hset], sq, p.ag_st);
+            if (p.hcs4) pf_gather_rows4(p, p.mixed, N * sizeof(float), C, c, false, hset, sq, p.ag_st);
+            else if (p.hf16) pf_swap_rows(p.mixhk[j], N * sizeof(__half), C, c, p.hg_pieces, p.hg_in[hset], p.hg_flags[hset], p.nhg_in[hset], p.nhg_flags[hset], sq, p.ag_st);
             else pf_swap_rows(p.mixed, N * sizeof(float), C, c, p.hg_pieces, p.hg_in[hset], p.hg_flags[hset], p.nhg_in[hset], p.nhg_flags[hset], sq, p.ag_st);
             ckc(cudaEventRecord(p.ev_ag[j], p.ag_st), "swap done");
         });
@@ -1608,7 +1666,8 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
             const unsigned sq = ++p.rg_seq;
             const int rset = (int) (sq & 1u);
-            pf_swap_rows(p.R, D * sizeof(float), C, c, p.hg_pieces, p.rg_in[rset], p.rg_flags + rset * 8, p.nrg_in[rset], p.nrg_flags + rset * 8, sq, p.ag_st);
+            if (p.hcs4) pf_gather_rows4(p, p.R, D * sizeof(float), C, c, true, rset, sq, p.ag_st);
+            else pf_swap_rows(p.R, D * sizeof(float), C, c, p.hg_pieces, p.rg_in[rset], p.rg_flags + rset * 8, p.nrg_in[rset], p.nrg_flags + rset * 8, sq, p.ag_st);
             ckc(cudaEventRecord(p.ev_rg[j], p.ag_st), "swap done");
         });
     };
@@ -1863,6 +1922,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                      std::chrono::duration<double, std::milli>(t_up - t_pass).count(),
                      std::chrono::duration<double, std::milli>(t_enq - t_pass).count(),
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_main).count());
+        if (pf_[0]->hcs4) std::fprintf(stderr, "; HC4 %s", hs ? "active" : "inactive");
         if (staging)
             for (int c = 0; c < NCARD; ++c)
                 std::fprintf(stderr, "; card %d experts %zu MiB copied in, %zu MiB read in place", c, pf_[c]->staged >> 20, pf_[c]->in_place >> 20);
