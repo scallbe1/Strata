@@ -367,6 +367,16 @@ void Gguf::attach_packed_q8(const std::string& pack_dir) {
     for (const auto& kv : tensors_)
         if (kv.first.find("_exps.weight") != std::string::npos)
             throw std::runtime_error("packed Q8: dense GGUF already contains experts");
+    size_t widened = 0;
+    for (auto& kv : tensors_) {
+        Tensor& t = kv.second;
+        if ((t.type == T_BF16 || t.type == T_F16) && conv::packed_float32_consumer(t.name)) {
+            owned_.emplace_back();
+            conv::convert(t, T_F32, owned_.back());
+            ++widened;
+        }
+    }
+    if (widened) std::fprintf(stderr, "packed Q8: %zu floating tensors widened exactly to F32\n", widened);
     const Map mp = map_file(file.string());
     if (mp.size != plan.total) throw std::runtime_error("packed Q8: file size changed");
     const char* roles[] = {"gate", "up", "down"};
