@@ -256,6 +256,20 @@ inline uint32_t wanted_type(const std::string& name) {
     return 0xFFFFFFFFu;
 }
 
+// Packed native Q8 dense files may keep float-only router, norm and recurrent
+// tensors in BF16/F16. Widen these exactly; do not requantize matrix weights
+// or touch the BF16/FP8 embedding sidecars.
+inline bool packed_float32_consumer(const std::string& name) {
+    auto ends = [&](const char* s) { const size_t n = std::strlen(s); return name.size() >= n && name.compare(name.size()-n,n,s)==0; };
+    const char* suffixes[] = {".ffn_gate_inp.weight", ".ffn_gate_inp_shexp.weight",
+        ".hc_attn_norm.weight", ".hc_ffn_norm.weight", ".ssm_alpha.weight", ".ssm_beta.weight",
+        ".ssm_conv1d.weight", ".ssm_a", ".ssm_dt.bias", ".ssm_norm.weight",
+        ".attn_q_norm.weight", ".attn_k_norm.weight", ".indexer.q_norm.weight", ".indexer.k_norm.weight",
+        ".ple_norm_key.weight", ".ple_norm_query.weight", ".ple_norm_conv.weight", ".ple_conv1d.weight"};
+    for (const char* s : suffixes) if (ends(s)) return true;
+    return name == "output_hc_norm.weight";
+}
+
 // `t` converted to `target` (Q8_0 or F32) into `out`; the Tensor then points at `out`
 inline void convert(Tensor& t, uint32_t target, std::vector<uint8_t>& out) {
     size_t n = 1;
