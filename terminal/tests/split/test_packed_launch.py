@@ -19,7 +19,7 @@ class PackedLaunch(unittest.TestCase):
                     "--mtp", "mtp", "--max-context", "131072"]
             cfg = {"split_engine": "on", "split_hybrid": True, "args": args, "exe":"native",
                    "cwd":tmp, "env":{"FNX_EXPERT_PROFILE":str(profile)}}
-            model = S.ModelFacts({"Q8_0":144}, int(119.53*S.GIB), "BF16", {"Q8_0":144},
+            model = S.ModelFacts({"Q8_0":144}, int(119.53*S.GIB), "BF16", {"Q8_0":144, "BF16":48},
                                  int(49*S.GIB), 48,512,"F8_E4M3","Q8_0",True)
             cards = [S.Card(i,"RTX 3090",24576,86,free_mib=24000) for i in range(4)]
             kw = dict(exe_for_cards=lambda n,cc:str(exe), system="linux", probe=lambda _:cards,
