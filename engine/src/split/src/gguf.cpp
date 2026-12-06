@@ -27,6 +27,9 @@
 #include <stdexcept>
 
 #include "tensor_convert.hpp"
+#include "packed_q8.hpp"
+#include <filesystem>
+#include <fstream>
 
 namespace fnx {
 
@@ -209,7 +212,7 @@ Gguf::~Gguf() {
     }
 }
 
-void Gguf::load_shard(const std::string& path, bool meta) {
+Gguf::Map Gguf::map_file(const std::string& path) {
     Map mp;
     mp.path = path;
 #ifdef _WIN32
@@ -239,12 +242,23 @@ void Gguf::load_shard(const std::string& path, bool meta) {
     mp.fd = open(path.c_str(), O_RDONLY);
     if (mp.fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st;
-    fstat(mp.fd, &st);
+    if (fstat(mp.fd, &st) != 0 || st.st_size <= 0) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: cannot stat " + path);
+    }
     mp.size = (size_t) st.st_size;
     mp.base = mmap(nullptr, mp.size, PROT_READ, MAP_SHARED, mp.fd, 0);
-    if (mp.base == MAP_FAILED) throw std::runtime_error("gguf: mmap failed for " + path);
+    if (mp.base == MAP_FAILED) {
+        close(mp.fd);
+        throw std::runtime_error("gguf: mmap failed for " + path);
+    }
 #endif
     maps_.push_back(mp);
+    return mp;
+}
+
+void Gguf::load_shard(const std::string& path, bool meta) {
+    const Map mp = map_file(path);
     Cur c{(const uint8_t*) mp.base, (const uint8_t*) mp.base + mp.size};
     if (c.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf: bad magic in " + path);
     c.get<uint32_t>();
@@ -335,6 +349,43 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         t.offset = data0 + offs[i];
         tensors_[t.name] = t;
     }
+}
+
+void Gguf::attach_packed_q8(const std::string& pack_dir) {
+#if FNX_27B
+    throw std::runtime_error("packed Q8: Flash-Next only");
+#else
+    namespace fs = std::filesystem;
+    const fs::path root(pack_dir), index = root / "native_experts.txt", file = root / "experts.bin";
+    if (!root.is_absolute() || fs::exists(root / "hadamard.txt") || fs::file_size(index) > 1024 * 1024)
+        throw std::runtime_error("packed Q8: require an absolute untransformed native pack");
+    if (converted_ || iq_experts_) throw std::runtime_error("packed Q8: dense file must not be converted");
+    std::ifstream in(index);
+    if (!in) throw std::runtime_error("packed Q8: cannot open native_experts.txt");
+    const PackedQ8Layout plan = packed_q8_layout(in, fs::file_size(file));
+    for (const auto& kv : tensors_)
+        if (kv.first.find("_exps.weight") != std::string::npos)
+            throw std::runtime_error("packed Q8: dense GGUF already contains experts");
+    const Map mp = map_file(file.string());
+    if (mp.size != plan.total) throw std::runtime_error("packed Q8: file size changed");
+    const char* roles[] = {"gate", "up", "down"};
+    for (size_t l = 0; l < plan.offsets.size(); ++l) {
+        for (int r = 0; r < 3; ++r) {
+            Tensor t;
+            t.name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+            t.type = T_Q8_0;
+            t.n_dims = 3;
+            t.ne[0] = r == 2 ? 640 : 2560;
+            t.ne[1] = r == 2 ? 2560 : 640;
+            t.ne[2] = 512;
+            t.expert_stride = (size_t) plan.blob;
+            t.nbytes = (size_t) plan.matrix * 512;  // logical bytes, used by expert residency sizing
+            t.data = (const uint8_t*) mp.base + plan.offsets[l] + r * plan.matrix;
+            t.shard = -1;  // Stager passes existing mapped pointers through, not contiguous reads
+            tensors_.emplace(t.name, std::move(t));
+        }
+    }
+#endif
 }
 
 const Tensor* Gguf::find(const std::string& name) const {
