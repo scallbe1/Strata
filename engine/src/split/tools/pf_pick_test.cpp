@@ -28,6 +28,13 @@ int main() {
     check(fnx::pf_pick(margin + 1673 * MiB - 1, margin).rows == 4096 && fnx::pf_pick(margin + 1673 * MiB - 1, margin).pass == 2, "4096 x 2");
     check(fnx::pf_pick(0, margin).rows == 4096 && fnx::pf_pick(0, margin).pass == 2, "nothing fits: the smallest");
 
+    // Long-context experimental pass size: strict geometry gate, preserve the
+    // validated two-chunk budget and require extra headroom for four chunks.
+    check(fnx::hybrid_long_context_pf_mib(4096, 2) == 1112, "hybrid two chunks unchanged");
+    check(fnx::hybrid_long_context_pf_mib(4096, 4) == 2499, "hybrid four chunks conservative budget");
+    check(fnx::hybrid_long_context_pf_mib(8192, 2) == 0, "hybrid unvalidated rows rejected");
+    check(fnx::hybrid_long_context_pf_mib(4096, 3) == 0, "hybrid unvalidated pass rejected");
+
     // 2. no arena: no pool, nothing off (the engine read slot_bytes[-1] / n[-1] here before the guard)
     fnx::ExpertCache off;
     off.arena_pool = -1;
