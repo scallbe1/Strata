@@ -143,6 +143,51 @@ class Decision:
 GIB = 1 << 30
 
 
+@dataclasses.dataclass(frozen=True)
+class HybridMemoryPlan:
+    """Conservative sizing only: not a promise that CUDA can pin or allocate the memory."""
+    feasible: bool
+    gpu_expert_gib_per_card: float
+    cold_expert_gib: float
+    host_required_gib: float
+    reasons: tuple[str, ...]
+
+
+def plan_hybrid_memory(cards: list[Card], model: ModelFacts, ram_available_gib: float, *,
+                       cache_mib: int = CONVERSATION_CACHE_MIB) -> HybridMemoryPlan:
+    """Size a symmetric expert split using the smallest free device, not total VRAM.
+
+    The split expert cache keeps a host copy of *all* routed weights, even hot
+    ones. Account for that copy, embeddings, exchange and conversation buffers,
+    and OS headroom. Never treat unknown free memory as available in hybrid mode.
+    The overhead estimate is for the tested 128K context, not an allocation probe.
+    """
+    import math
+
+    if (len(cards) < 2 or len(cards) > MAX_CARDS or
+            any(c.free_mib is None for c in cards) or
+            not math.isfinite(ram_available_gib) or ram_available_gib < 0 or
+            model.routed_bytes <= 0 or model.embd_ram_bytes < 0 or cache_mib < 0):
+        return HybridMemoryPlan(False, 0, 0, 0, ("invalid or unavailable memory facts",))
+    # Additional VRAM margin for cache-window slots, allocation rounding and
+    # differences from the reference A6000 measurements.
+    overhead = CARD_OVERHEAD_GIB + 1.0
+    room = min(c.room_mib for c in cards) / 1024
+    budget = max(0.0, room - overhead)
+    total = model.routed_bytes / GIB
+    cold = max(0.0, total - budget * len(cards))
+    host = (total + model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB
+            + cache_mib / 1024 + 16.0)
+    why = []
+    if budget <= 0:
+        why.append("insufficient free VRAM for dense weights and cache windows")
+    if cold >= total:
+        why.append("no routed expert capacity remains on GPU")
+    if ram_available_gib < host:
+        why.append(f"hybrid split needs about {host:.1f} GiB available host RAM, including all expert copies")
+    return HybridMemoryPlan(not why, min(budget, total / len(cards)), cold, host, tuple(why))
+
+
 def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
     """The facts the rule needs from the GGUF set whose first shard is named (all shards of the -0000N-of-0000M set are read)."""
     from tools.gguf_reader import GGUFFile
