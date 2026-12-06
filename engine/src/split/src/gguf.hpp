@@ -41,6 +41,8 @@ struct Tensor {
     size_t nbytes = 0;
     int shard = -1;                  // the file it is in (-1: not from a GGUF file) and where in it
     uint64_t offset = 0;
+    size_t expert_stride = 0;       // zero = contiguous matrices; packed gate/up/down use the full blob stride
+    size_t matrix_stride() const { return expert_stride ? expert_stride : (size_t) ne[1] * row_bytes(); }
     size_t row_bytes() const;        // bytes of one ne0 row
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
 };
@@ -49,6 +51,7 @@ class Gguf {
 public:
     explicit Gguf(const std::string& first_shard);   // finds the other "-0000N-of-0000M" shards beside it
     ~Gguf();
+    void attach_packed_q8(const std::string& pack_dir);  // explicit native expert sidecar, no conversion
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
     // metadata of the first shard: integers, floats, strings, and integer arrays
@@ -96,6 +99,7 @@ private:
     std::deque<std::vector<uint8_t>> owned_;   // tensors converted at load (tensor_convert.hpp): their bytes live here, not in a file
     int converted_ = 0;
     bool iq_experts_ = false;
+    Map map_file(const std::string& path);
     void load_shard(const std::string& path, bool meta);
     void convert_small_tensors();
 };
