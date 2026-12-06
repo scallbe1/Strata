@@ -81,18 +81,23 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     // graphs and cuBLAS workspaces (UD-Q4_K_XL on 2 x 48 GB: 6.5 GB are free after the weights; 8192 x 2 fits but leaves 0.8 GB, 4096 x 4 leaves 2.3 GB)
     constexpr size_t PF_MARGIN_MIB = 2000;
     if (std::getenv("FNX_HYBRID_LONG_CONTEXT")) {
+        const long long guard_rows = env_int("FNX_PF_ROWS", 0), guard_pass = env_int("FNX_PF_PASS", 0);
+        const size_t pf_mib = hybrid_long_context_pf_mib(guard_rows, guard_pass);
         if (env_int("FNX_HYBRID_LONG_CONTEXT", 0) != 1 || NCARD != 4 || lanes != 1 ||
-            max_ctx <= 131072 || max_ctx > 262144 || m.arena || !kv_q8() ||
-            env_int("FNX_PF_ROWS", 0) != 4096 || env_int("FNX_PF_PASS", 0) != 2)
-            throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: requires four cards, one lane, int8 KV, no arena and 4096 x 2 prefill");
+            max_ctx <= 131072 || max_ctx > 262144 || m.arena || !kv_q8() || !pf_mib)
+            throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: requires four cards, one lane, int8 KV, no arena and 4096 x 2 or 4096 x 4 prefill");
+        // The four-pass budget is deliberately conservative until measured on hardware.
+        // Keep expert staging at or below the tested allocation for the experimental path.
+        if (guard_pass == 4 && (env_int("FNX_PF_STAGE_MIB", 384) > 384 || env_flag("FNX_PF_MOE_Q8")))
+            throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: 4096 x 4 requires staging <= 384 MiB and default MoE arithmetic");
         // Actual free bytes after loading weights, before allocating the KV or prompt buffers.
-        // Include the measured 4096x2 prefill workspace and an extra 512 MiB unmeasured margin.
+        // Include the geometry-specific workspace and an extra 512 MiB unmeasured margin.
         for (int card = 0; card < NCARD; ++card) {
             ck(cudaSetDevice(m.cards[card].dev), "cudaSetDevice");
             size_t fr = 0, total = 0;
             ck(cudaMemGetInfo(&fr, &total), "cudaMemGetInfo");
             const size_t need = (size_t)n_pages * kvp_page(card) * sizeof(uint16_t) +
-                ((PF_MARGIN_MIB + 1112 + 512) << 20) + (size_t)MAXT * (max_ctx / 4) * sizeof(float);
+                ((PF_MARGIN_MIB + pf_mib + 512) << 20) + (size_t)MAXT * (max_ctx / 4) * sizeof(float);
             if (fr < need) throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: card " + std::to_string(card) +
                 " needs " + std::to_string(need >> 20) + " MiB free after weights, has " + std::to_string(fr >> 20));
             std::fprintf(stderr, "fnx: long-context guard card %d: %zu MiB free, %zu MiB required\n", card, fr >> 20, need >> 20);
