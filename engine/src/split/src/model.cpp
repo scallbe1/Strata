@@ -596,7 +596,7 @@ struct Up {
         w.n_out = r1 - r0;
         w.row_bytes = t.row_bytes();
         stride = (size_t) w.n_out * w.row_bytes;
-        const size_t src_mat = (size_t) t.ne[1] * w.row_bytes;
+        const size_t src_mat = t.matrix_stride();
         std::vector<uint8_t> h((size_t) t.ne[2] * stride);
         for (int64_t e = 0; e < t.ne[2]; ++e) std::memcpy(&h[e * stride], t.data + e * src_mat + (size_t) r0 * w.row_bytes, stride);
         w.p = put<uint8_t>(h.data(), h.size());
@@ -613,13 +613,14 @@ struct Up {
         w.n_out = 2 * (r1 - r0);
         w.row_bytes = t1.row_bytes();
         stride = (size_t) w.n_out * w.row_bytes;
-        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;
+        const size_t half = (size_t) (r1 - r0) * w.row_bytes;
+        const size_t src_mat1 = t1.matrix_stride(), src_mat2 = t2.matrix_stride();
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t1.ne[2] * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
         for (int64_t e = 0; e < t1.ne[2]; ++e) {
-            std::memcpy(&h[e * stride], t1.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
-            std::memcpy(&h[e * stride + half], t2.data + e * src_mat + (size_t) r0 * w.row_bytes, half);
+            std::memcpy(&h[e * stride], t1.data + e * src_mat1 + (size_t) r0 * w.row_bytes, half);
+            std::memcpy(&h[e * stride + half], t2.data + e * src_mat2 + (size_t) r0 * w.row_bytes, half);
         }
         place(w, h, bytes, stride, host_of);
         return w;
@@ -643,7 +644,7 @@ struct Up {
         w.n_out = (int) t.ne[1];
         w.row_bytes = (size_t) (b1 - b0) * ti.bytes;
         stride = (size_t) w.n_out * w.row_bytes;
-        const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;
+        const size_t src_row = t.row_bytes(), src_mat = t.matrix_stride();
         if (b0 < 0 || b1 <= b0 || (size_t) b1 * ti.bytes > src_row)
             throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
                                      std::to_string(src_row / ti.bytes));
@@ -1304,6 +1305,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                      " visible: set CUDA_VISIBLE_DEVICES (a config's \"gpu\") to " + std::to_string(NCARD) +
                                      " of them, or build for " + std::to_string(ndev) + " (make FNX_NCARD=" + std::to_string(ndev) + ")");
         check_cards();
+    }
+    if (const char* pack = std::getenv("FNX_Q8_PACK")) {
+        if (how != Load::PLAIN) throw std::runtime_error("packed Q8: plain loads only");
+        g.attach_packed_q8(pack);
     }
     check_supported(g);
 #if FNX_27B
