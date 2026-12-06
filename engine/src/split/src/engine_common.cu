@@ -1,6 +1,7 @@
 // The parts of the Engine (engine.hpp) that do not depend on the model, for every model's build: see engine_parts.hpp.
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "embedding_rows.hpp"
 
 #include <cuda_runtime.h>
 #ifdef _WIN32
@@ -466,6 +467,7 @@ void Engine::embed_token(int tok, int cell, float* out) const {
     if (tok < 0 || tok >= m_.vocab) throw std::runtime_error("embed: token " + std::to_string(tok) + " outside the vocabulary");
     const Tensor& te = *m_.tok_embd;
     const uint8_t* row = te.data + (size_t) tok * te.row_bytes();
+    if (te.type == T_BF16) { decode_bf16_row(row, N, out); return; }
     for (int b = 0; b < N / 32; ++b) {
         uint16_t dh;
         std::memcpy(&dh, row + b * 34, 2);
