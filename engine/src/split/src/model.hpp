@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -240,6 +241,8 @@ enum class Load { PLAIN, HOLD, ATTACH };
 struct Model {
     Gguf g;
     std::vector<CardW> cards;
+    std::unique_ptr<Gguf> embd_sidecar, ple_sidecar;
+    float ple_fp8_scale = 1.0f;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host
     const Tensor* ple_table = nullptr;
     std::vector<uint64_t> ple_mult, ple_off, ple_vocab;
