@@ -131,6 +131,7 @@ class Decision:
     quiet: bool = False             # auto mode and a "no": the launch says nothing and starts the normal layer split
     arch: str = ""                  # the cards' architecture ("sm_86", "gfx1201"); empty when no card was probed (the run manifest records it)
     routed_types: tuple = ()        # the model's routed-expert types, sorted (the run manifest records them)
+    hybrid: HybridMemoryPlan | None = None
 
     @property
     def line(self) -> str:
@@ -234,7 +235,7 @@ def scan_model(first_shard: str | pathlib.Path) -> ModelFacts:
 
 
 def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: float, ram_available_gib: float, model: ModelFacts,
-           context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB) -> Decision:
+           context: int = TESTED_CONTEXT, allow_untested: bool = False, cache_mib: int = CONVERSATION_CACHE_MIB, hybrid: bool = False) -> Decision:
     """Whether the all-cards split engine runs this launch, with plain reasons when not."""
     if not enabled:
         return Decision(False, ["the all-cards split engine is off (it is opt-in)"])
@@ -296,14 +297,28 @@ def decide(*, enabled: bool, system: str, cards: list[Card], ram_total_gib: floa
         why.append(f"the per-layer embedding table is {model.ple_type}, it needs IQ4_NL or Q8_0")
     if (model.layers, model.experts) != (LAYERS, EXPERTS):
         why.append("it only knows Qwen3.8-Flash-Next (48 layers, 512 experts)")
+    plan = None
+    if hybrid:
+        if system != "linux" or n != 4 or any(c.vendor != "nvidia" or c.cc != 86 for c in cards):
+            why.append("hybrid split is experimental on four Linux sm_86 cards only")
+        if context > TESTED_CONTEXT:
+            why.append("hybrid split is limited to 128K until longer-context memory is measured")
+        if set(model.routed_types) != {"Q8_0"}:
+            why.append("hybrid split currently plans Q8_0 routed experts only")
+        plan = plan_hybrid_memory(cards, model, ram_available_gib, cache_mib=cache_mib)
+        why.extend(plan.reasons)
+        untested.append("hybrid host expert residency")
     need_vram = model.routed_bytes / GIB / max(n, 1) + CARD_OVERHEAD_GIB
     need_ram = model.embd_ram_bytes / GIB + RAM_PINNED_BUFFERS_GIB + cache_mib / 1024
-    if cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
+    if not hybrid and cards and n >= 2 and min(c.room_mib for c in cards) / 1024 < need_vram:
         has = f"{min(c.room_mib for c in cards) / 1024:.0f} GiB" + (" free" if any(c.free_mib is not None for c in cards) else "")   # free memory when it was read, else the size
         why.append(f"all the experts do not fit in the cards' memory (each card needs about {need_vram:.0f} GiB, has {has})")
-    if ram_available_gib < need_ram + RAM_SPARE_GIB:
+    if not hybrid and ram_available_gib < need_ram + RAM_SPARE_GIB:
         why.append(f"there is not enough free RAM (about {need_ram + RAM_SPARE_GIB:.0f} GiB needed, {ram_available_gib:.0f} GiB free)")
-    facts = dict(arch="/".join(archs), routed_types=tuple(sorted(model.routed_types)))
+    if plan is not None:
+        need_vram = plan.gpu_expert_gib_per_card + CARD_OVERHEAD_GIB + 1.0
+        need_ram = plan.host_required_gib
+    facts = dict(arch="/".join(archs), routed_types=tuple(sorted(model.routed_types)), hybrid=plan)
     if why:
         return Decision(False, why, n, untested, need_vram, need_ram, **facts)
     return Decision(True, [], n, untested, need_vram, need_ram, **facts)
@@ -326,6 +341,13 @@ def split_config(base: dict, decision: Decision, *, exe: str, native: str, mtp_d
         cfg["args"].append("--vision")
     # every expert in the cards' memory, no expert cache, no arena: the engine reads these two at start
     cfg["env"] = {**(base.get("env") or {}), "FNX_ARENA": "0", "FNX_EXPERT_RAM_GIB": "off"}
+    if decision.hybrid is not None:
+        import math
+        if not decision.hybrid.feasible:
+            raise ValueError("hybrid memory plan is not feasible")
+        # Round up, never reduce the cold target below the memory plan.
+        cfg["env"]["FNX_EXPERT_RAM_GIB"] = str(math.ceil(decision.hybrid.cold_expert_gib * 1024) / 1024)
+        cfg["args"][cfg["args"].index("--batch") + 1] = "1"
     cfg["split_fallback"] = {k: base[k] for k in ("exe", "args", "env", "layer_split", "replicas", "user_args", "drafting", "cwd") if k in base}
     # The split engine runs the model's own draft layer (the MTP) and nothing else. Saying so in the config ("drafting": "mtp") keeps serve/server.py's
     # drafter step, which resolves Auto to DFlash2 where the engine has it, from adding DFlash2 flags to the split engine's arguments (it would refuse them
@@ -519,6 +541,22 @@ def _auto_gates(d: Decision, cards: list[Card], model: ModelFacts, chosen: str, 
 ASSUMED_MODEL = ModelFacts(routed_types={"Q4_K": 1}, routed_bytes=0, embd_type="Q8_0", shexp_types={"Q8_0": 1}, embd_ram_bytes=0, layers=LAYERS, experts=EXPERTS)
 
 
+def hybrid_requested(cfg: dict, mode_: str) -> bool:
+    """Only an explicit on + JSON boolean grants the experimental path."""
+    return mode_ == "on" and cfg.get("split_hybrid") is True
+
+
+def hybrid_profile_ready(cfg: dict) -> bool:
+    """Require a caller-supplied split-engine routing profile, not a native profile."""
+    import os
+    profile = (cfg.get("env") or {}).get("FNX_EXPERT_PROFILE")
+    try:
+        return bool(profile and os.path.isabs(profile) and pathlib.Path(profile).is_file()
+                    and pathlib.Path(profile).stat().st_size == 2 * LAYERS * EXPERTS * 4)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None = None, context: int = TESTED_CONTEXT, system: str | None = None,
              allow_untested: bool = False, probe=None, ram=None, scan=None, exe_for_cards=None, kv: str | None = None) -> bool:
     """Would the launch start the all-cards split engine? The answer of the rule apply_to_config uses, asked BEFORE the model's files, the engine package or the
@@ -544,9 +582,12 @@ def expected(cfg: dict, *, indexes: list[int] | None = None, native: str | None 
         model = ASSUMED_MODEL
         if native and os.path.isfile(native):
             model = (scan or scan_model)(native)
+        hybrid = hybrid_requested(cfg, m)
+        if hybrid and (not native or not os.path.isfile(native) or not hybrid_profile_ready(cfg)):
+            return False
         experimental_ok = m == "on" and bool(cards) and cards[0].vendor == "amd"
         d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
-                   allow_untested=allow_untested or experimental_ok)
+                   allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid)
         if not d.use_split or _auto_gates(d, cards, model, chosen, m) is not None:
             return False
         if exe_for_cards is not None:
@@ -598,6 +639,8 @@ def record_launch_manifest(d: Decision, mode_: str, environ: dict | None = None)
             "split_engine_mode": mode_, "engine": "all-cards-split" if d.use_split else "native-layer-split", "reasons": list(d.reasons),
             "cards": d.cards, "card_arch": d.arch, "routed_types": list(d.routed_types), "untested": list(d.untested),
             "need_vram_gib": round(d.need_vram_gib, 1), "need_ram_gib": round(d.need_ram_gib, 1), "amd_auto_rule": auto_rule(d)}}
+        if d.hybrid is not None:
+            doc["launch"]["hybrid_memory"] = dataclasses.asdict(d.hybrid)
         path = target + ".launch.json"
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -644,9 +687,12 @@ def _apply(cfg: dict, *, exe_for_cards, system, allow_untested, probe, ram, scan
         return Decision(False, [f"the model file could not be read ({type(e).__name__})"])
     context = int(_flag(args, "--max-context") or 8192)
     # an AMD architecture nobody has run (gfx1100..1103, gfx1200) starts only on the person's explicit "on", with the engine's own self-test as the guard
+    hybrid = hybrid_requested(cfg, mode_)
+    if hybrid and not hybrid_profile_ready(cfg):
+        return Decision(False, ["hybrid split requires an absolute FNX_EXPERT_PROFILE with 49152 uint32 tallies"], len(cards))
     experimental_ok = mode_ == "on" and bool(cards) and cards[0].vendor == "amd"
     d = decide(enabled=True, system=system, cards=cards, ram_total_gib=total, ram_available_gib=avail, model=model, context=context,
-               allow_untested=allow_untested or experimental_ok)
+               allow_untested=allow_untested or experimental_ok or hybrid, hybrid=hybrid)
     if not d.use_split:
         return d
     gate = _auto_gates(d, cards, model, chosen, mode_)
