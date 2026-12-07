@@ -471,6 +471,10 @@ struct Engine::Pf {
     bool stage_profile = false;
     cudaEvent_t stage_begin[NL] = {}, stage_end[NL] = {}, wait_begin[NL] = {}, wait_end[NL] = {};
     int* stage_counts = nullptr; // pinned [layer][chunk][expert] route counts, read after pass completion
+    struct PhasePair { cudaEvent_t begin = nullptr, end = nullptr; };
+    bool phase_profile = false;
+    PhasePair att_phase[NL], ffn_phase[NL], moe_phase[NL][Engine::PF_PASS];
+    PhasePair hc_phase_time[NL][2][Engine::PF_PASS], hc_gather_time[NL][2][Engine::PF_PASS];
 };
 
 namespace {
@@ -1230,6 +1234,23 @@ void Engine::prefill_alloc() {
                     }
             }
         }
+        p->phase_profile = env_flag("FNX_PF_PHASE_PROFILE");
+        if (p->phase_profile) {
+            auto alloc_pair = [&](Pf::PhasePair& x) {
+                ckc(cudaEventCreate(&x.begin), "phase profile event"); own_event(x.begin);
+                ckc(cudaEventCreate(&x.end), "phase profile event"); own_event(x.end);
+            };
+            for (int l = 0; l < NL; ++l) {
+                alloc_pair(p->att_phase[l]); alloc_pair(p->ffn_phase[l]);
+                if (l == NL - 1) continue;
+                for (int j = 0; j < p->pass; ++j) {
+                    alloc_pair(p->moe_phase[l][j]);
+                    for (int h = 0; h < 2; ++h) {
+                        alloc_pair(p->hc_phase_time[l][h][j]); alloc_pair(p->hc_gather_time[l][h][j]);
+                    }
+                }
+            }
+        }
         p->alloc_bytes = pf_card_bytes;
         pf_[c] = p;
         if (env_flag("FNX_PF_TIMING"))
@@ -1650,18 +1671,23 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             __half* mh = p.hf16 ? p.mixhk[j] : nullptr;
             if (half == 0) {
                 ckc(cudaStreamWaitEvent(s, p.ev_rf[j], 0), "ffn sum");
+                if (p.phase_profile && l < NL - 1) ckc(cudaEventRecord(p.hc_phase_time[l][half][j].begin, s), "phase HC begin");
                 for (int q = 0; q < nq; ++q) pf_hc_read_rows(p, p.R, p.bo_f, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed, p.inj_a, Q0(q), QN(q), s, mh);
             } else {
                 ckc(cudaStreamWaitEvent(s, p.ev_ra[j], 0), "attention sum");
+                if (p.phase_profile && l < NL - 1) ckc(cudaEventRecord(p.hc_phase_time[l][half][j].begin, s), "phase HC begin");
                 for (int q = 0; q < nq; ++q) pf_hc_read_rows(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, Q0(q), QN(q), s, mh);
             }
+            if (p.phase_profile && l < NL - 1) ckc(cudaEventRecord(p.hc_phase_time[l][half][j].end, s), "phase HC end");
             ckc(cudaEventRecord(p.ev_hc[j], s), "hc event");
             ckc(cudaStreamWaitEvent(p.ag_st, p.ev_hc[j], 0), "hc wait");
+            if (p.phase_profile && l < NL - 1) ckc(cudaEventRecord(p.hc_gather_time[l][half][j].begin, p.ag_st), "phase HC gather begin");
             const unsigned sq = ++p.hg_seq;
             const int hset = (int) (sq & 1u);
             if (p.hcs4) pf_gather_rows4(p, p.mixed, N * sizeof(float), C, c, false, hset, sq, p.ag_st);
             else if (p.hf16) pf_swap_rows(p.mixhk[j], N * sizeof(__half), C, c, p.hg_pieces, p.hg_in[hset], p.hg_flags[hset], p.nhg_in[hset], p.nhg_flags[hset], sq, p.ag_st);
             else pf_swap_rows(p.mixed, N * sizeof(float), C, c, p.hg_pieces, p.hg_in[hset], p.hg_flags[hset], p.nhg_in[hset], p.nhg_flags[hset], sq, p.ag_st);
+            if (p.phase_profile && l < NL - 1) ckc(cudaEventRecord(p.hc_gather_time[l][half][j].end, p.ag_st), "phase HC gather end");
             ckc(cudaEventRecord(p.ev_ag[j], p.ag_st), "swap done");
         });
     };
@@ -1695,6 +1721,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         } else k_f32_f16<<<grid_for((size_t) C * N), 256, 0, b.st>>>(p.mixed, (size_t) C * N, p.xh);
     };
     for (int l = 0; l < NL; ++l) {
+        if (pf_[0]->phase_profile) each([&](int, CardBuf& b, const CardW&, Pf& p) {
+            ckc(cudaEventRecord(p.att_phase[l].begin, b.st), "phase attention begin");
+        });
         if (staging && l + 1 < NL - 1) stage_in(l + 1);   // the last layer runs no experts
 #if FNX_DF2
         // DFlash2: layer l - 1's completed output (its FFN half's sum folded into R as the next read would) is the tap of the rows of the last kRing positions of
@@ -1802,7 +1831,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             });
         }
         if (is_attn(l)) each([&](int c, CardBuf& b, const CardW& w, Pf& p) { finish_att(c, b, w, p, l); });   // the last chunk
+        if (pf_[0]->phase_profile) each([&](int, CardBuf& b, const CardW&, Pf& p) {
+            ckc(cudaEventRecord(p.att_phase[l].end, b.st), "phase attention end");
+        });
         if (l == NL - 1 && !mtp_) continue;
+        if (pf_[0]->phase_profile) each([&](int, CardBuf& b, const CardW&, Pf& p) {
+            ckc(cudaEventRecord(p.ffn_phase[l].begin, b.st), "phase FFN begin");
+        });
         for (int j = 0; j < nk; ++j) {
             use(j);
             each([&](int, CardBuf& b, const CardW&, Pf& p) {
@@ -1853,6 +1888,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
+                if (p.phase_profile) ckc(cudaEventRecord(p.moe_phase[l][j].begin, s), "phase MoE begin");
                 if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
@@ -1861,6 +1897,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     swiglu_h16(p.gu, ffs, P, p.h16, s);
                     moe_down_mma(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.h16, p.part, s);
                 }
+                if (p.phase_profile) ckc(cudaEventRecord(p.moe_phase[l][j].end, s), "phase MoE end");
                 if (staging && j == nk - 1) ckc(cudaEventRecord(p.ev_done[l & 1], s), "stage done");
                 // the shared expert: rows P + t of part
                 pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
@@ -1879,6 +1916,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 else pf_ring(p, c, p.bo_f, C, &m, b.ring.err, b.st);
             });
         }
+        if (pf_[0]->phase_profile) each([&](int, CardBuf& b, const CardW&, Pf& p) {
+            ckc(cudaEventRecord(p.ffn_phase[l].end, b.st), "phase FFN end");
+        });
     }
     static const bool draft8 = env_flag("FNX_PF_DRAFT8");
     if (mtp_ && !draft8)
@@ -1912,6 +1952,30 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     });
     if (err) throw std::runtime_error("prefill: ring error " + std::to_string(err));
     const auto t_main = std::chrono::steady_clock::now();
+    if (pf_[0]->phase_profile)
+        each([&](int c, CardBuf&, const CardW&, Pf& p) {
+            auto ms = [&](const Pf::PhasePair& x) {
+                float t = 0; ckc(cudaEventElapsedTime(&t, x.begin, x.end), "phase elapsed"); return (double)t;
+            };
+            double gdn = 0, attn = 0, ffn = 0, moe = 0, hc = 0, gather = 0;
+            for (int l = 0; l < NL; ++l) {
+                (is_attn(l) ? attn : gdn) += ms(p.att_phase[l]);
+                if (l < NL - 1 || mtp_) ffn += ms(p.ffn_phase[l]);
+                if (l == NL - 1) continue;
+                for (int j = 0; j < nk; ++j) {
+                    moe += ms(p.moe_phase[l][j]);
+                    if (hs) for (int h = 0; h < 2; ++h) {
+                        if (h == 0 ? l <= PLE_LAYER : l < PLE_LAYER) continue;
+                        hc += ms(p.hc_phase_time[l][h][j]);
+                        gather += ms(p.hc_gather_time[l][h][j]);
+                    }
+                }
+            }
+            // MoE and split HC compute are subsets of the main-stream phases;
+            // gather runs on another stream and overlaps those phases.
+            std::fprintf(stderr, "phase profile at %d card %d: GDN phase %.1f ms, attention phase %.1f ms, FFN phase %.1f ms, routed MoE %.1f ms, split HC compute %.1f ms, split HC gather %.1f ms\n",
+                         pos_, c, gdn, attn, ffn, moe, hc, gather);
+        });
     if (staging && pf_[0]->stage_profile)
         each([&](int c, CardBuf&, const CardW& w, Pf& p) {
             double copy_ms = 0, wait_ms = 0;
