@@ -467,6 +467,10 @@ struct Engine::Pf {
     size_t staged = 0, in_place = 0;  // the pass's expert bytes copied in, and left in RAM
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_ready[2], ev_done[2];   // stage[k] filled; its layer's experts done with
+    // Optional telemetry only; measure copy-stream intervals and exposed compute-stream waits.
+    bool stage_profile = false;
+    cudaEvent_t stage_begin[NL] = {}, stage_end[NL] = {}, wait_begin[NL] = {}, wait_end[NL] = {};
+    int* stage_counts = nullptr; // pinned [layer][chunk][expert] route counts, read after pass completion
 };
 
 namespace {
@@ -1215,6 +1219,16 @@ void Engine::prefill_alloc() {
                     ckc(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
                     own_event(*e);
                 }
+            p->stage_profile = env_flag("FNX_PF_STAGE_PROFILE");
+            if (p->stage_profile) {
+                ckc(cudaMallocHost(&p->stage_counts, (size_t) NL * PF_PASS * NEXP * sizeof(int)), "stage profile counts");
+                own_pinned(p->stage_counts);
+                for (int l = 0; l < NL - 1; ++l)
+                    for (cudaEvent_t* e : {&p->stage_begin[l], &p->stage_end[l], &p->wait_begin[l], &p->wait_end[l]}) {
+                        ckc(cudaEventCreate(e), "stage profile event");
+                        own_event(*e);
+                    }
+            }
         }
         p->alloc_bytes = pf_card_bytes;
         pf_[c] = p;
@@ -1582,7 +1596,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     auto stage_in = [&](int l) {
         each([&](int, CardBuf&, const CardW&, Pf& p) {
             ckc(cudaStreamWaitEvent(p.cs, p.ev_done[l & 1], 0), "stage wait");
+            if (p.stage_profile) ckc(cudaEventRecord(p.stage_begin[l], p.cs), "stage profile begin");
             for (const Pf::Copy& c : p.copies[l]) ckc(cudaMemcpyAsync(c.dst, c.src, c.n, cudaMemcpyDefault, p.cs), "stage copy");
+            if (p.stage_profile) ckc(cudaEventRecord(p.stage_end[l], p.cs), "stage profile end");
             ckc(cudaEventRecord(p.ev_ready[l & 1], p.cs), "stage ready");
         });
     };
@@ -1818,7 +1834,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 DW gu_e = L.gu_e, down_e = L.down_e;
                 if (staging) {
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
-                    if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                    if (j == 0) {
+                        if (p.stage_profile) ckc(cudaEventRecord(p.wait_begin[l], s), "stage profile wait begin");
+                        ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
+                        if (p.stage_profile) ckc(cudaEventRecord(p.wait_end[l], s), "stage profile wait end");
+                    }
                 }
                 if (sf) swap_join(b, p, j);
                 else pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
@@ -1827,6 +1847,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);
                 ckc(cudaMemsetAsync(p.cnt, 0, NEXP * 4, s), "cnt");
                 k_pf_count<<<(P + 255) / 256, 256, 0, s>>>(p.topi, P, p.cnt);
+                if (staging && p.stage_profile)
+                    ckc(cudaMemcpyAsync(p.stage_counts + ((size_t)l * PF_PASS + j) * NEXP, p.cnt,
+                                        NEXP * sizeof(int), cudaMemcpyDeviceToHost, s), "stage profile route counts");
                 if (b.route_cnt) route_count(p.topi, P, b.route_cnt + (size_t) (NL + l) * NEXP, s);
                 k_pf_jobbase<<<1, NEXP, 0, s>>>(p.cnt, p.jbase, p.njobs);
                 k_pf_fill<<<NEXP, PF_FILL_THREADS, 0, s>>>(p.topi, P, p.cnt, p.jbase, p.jobs_gu, p.jobs_dn);
@@ -1889,6 +1912,36 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
     });
     if (err) throw std::runtime_error("prefill: ring error " + std::to_string(err));
     const auto t_main = std::chrono::steady_clock::now();
+    if (staging && pf_[0]->stage_profile)
+        each([&](int c, CardBuf&, const CardW& w, Pf& p) {
+            double copy_ms = 0, wait_ms = 0;
+            size_t copied = 0, used = 0, cold_inplace = 0, copy_count = 0;
+            size_t routes = 0, hot_routes = 0, stage_routes = 0, inplace_routes = 0;
+            for (int l = 0; l < NL - 1; ++l) {
+                float a = 0, b = 0;
+                ckc(cudaEventElapsedTime(&a, p.stage_begin[l], p.stage_end[l]), "stage profile copy elapsed");
+                ckc(cudaEventElapsedTime(&b, p.wait_begin[l], p.wait_end[l]), "stage profile wait elapsed");
+                copy_ms += a; wait_ms += b;
+                for (const Pf::Copy& x : p.copies[l]) { copied += x.n; ++copy_count; }
+                const size_t bytes = w.L[l].gu_e_stride + w.L[l].down_e_stride;
+                for (int e = 0; e < NEXP; ++e) {
+                    size_t n = 0;
+                    for (int j = 0; j < nk; ++j)
+                        n += (size_t)p.stage_counts[((size_t)l * PF_PASS + j) * NEXP + e];
+                    if (!n) continue;
+                    routes += n;
+                    const size_t i = (size_t)l * NEXP + e;
+                    if (p.slot_h[i] >= 0) hot_routes += n;
+                    else if (p.ep_hgu[i] == w.ec_host_gu[i]) { cold_inplace += bytes; inplace_routes += n; }
+                    else { used += bytes; stage_routes += n; }
+                }
+            }
+            // Copy stream intervals overlap compute and other cards: do not sum them into wall time.
+            std::fprintf(stderr, "stage profile at %d card %d: DMA %.1f ms, exposed wait %.1f ms, copied %.1f MiB in %zu copies, used %.1f MiB, unused %.1f MiB, active mapped %.1f MiB; routes %zu hot %zu staged %zu mapped %zu\n",
+                         pos_, c, copy_ms, wait_ms, copied / 1048576.0, copy_count, used / 1048576.0,
+                         (copied - std::min(copied, used)) / 1048576.0, cold_inplace / 1048576.0,
+                         routes, hot_routes, stage_routes, inplace_routes);
+        });
     if (mtp_ && draft8)
         for (int j = 0; j < nk; ++j) {
             use(j);
