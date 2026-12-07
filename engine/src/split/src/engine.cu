@@ -97,12 +97,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: 4096 x 4 requires staging <= 384 MiB and default MoE arithmetic");
         // Actual free bytes after loading weights, before allocating the KV or prompt buffers.
         // Include the geometry-specific workspace and an extra 512 MiB unmeasured margin.
+        // HC4 measured 120 MiB more per card on 4x3090 (2249 -> 2129 MiB free).
+        // Allow 256 MiB on top of the unchanged base guard for this experimental path.
+        constexpr size_t HC4_MARGIN_MIB = 256;
         for (int card = 0; card < NCARD; ++card) {
             ck(cudaSetDevice(m.cards[card].dev), "cudaSetDevice");
             size_t fr = 0, total = 0;
             ck(cudaMemGetInfo(&fr, &total), "cudaMemGetInfo");
             const size_t need = (size_t)n_pages * kvp_page(card) * sizeof(uint16_t) +
-                ((PF_MARGIN_MIB + pf_mib + 512 + (hc4 ? 512 : 0)) << 20) + (size_t)MAXT * (max_ctx / 4) * sizeof(float);
+                ((PF_MARGIN_MIB + pf_mib + 512 + (hc4 ? HC4_MARGIN_MIB : 0)) << 20) + (size_t)MAXT * (max_ctx / 4) * sizeof(float);
             if (fr < need) throw std::runtime_error("FNX_HYBRID_LONG_CONTEXT: card " + std::to_string(card) +
                 " needs " + std::to_string(need >> 20) + " MiB free after weights, has " + std::to_string(fr >> 20));
             std::fprintf(stderr, "fnx: long-context guard card %d: %zu MiB free, %zu MiB required\n", card, fr >> 20, need >> 20);
