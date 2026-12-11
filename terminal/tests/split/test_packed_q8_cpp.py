@@ -20,6 +20,14 @@ int main() {
     std::istringstream s("# strata native experts v3:\n0 8 8 0 3264 0 0 0\n1 8 8 6528 3264 0 0 0\n");
     auto p = fnx::packed_q8_layout(s, 13056, 2, 2, 32, 32);
     assert(p.matrix == 1088 && p.blob == 3264 && p.offsets[1] == 6528);
+    std::ostringstream legacy;
+    legacy << "# strata native experts v3: layer gu_type d_type offset blob_bytes\n";
+    for (int l = 0; l < 48; ++l) legacy << l << " 8 8 " << (uint64_t)l * 2673868800ULL << " 5222400\n";
+    std::istringstream real(legacy.str());
+    const auto actual = fnx::packed_q8_layout(real, 128345702400ULL);
+    assert(actual.blob == 5222400 && actual.offsets.back() == 47 * 2673868800ULL);
+    std::istringstream truncated("# strata native experts v3:\n0 8 8 0 3264 0\n");
+    try { fnx::packed_q8_layout(truncated, 6528, 1, 2, 32, 32); return 2; } catch (const std::runtime_error&) {}
     fnx::Tensor t;
     t.expert_stride = p.blob;
     assert(t.matrix_stride() == 3264);

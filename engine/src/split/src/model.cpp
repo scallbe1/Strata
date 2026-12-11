@@ -1352,7 +1352,27 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         yarn_factor = mr.yarn_factor;
         yarn_orig = mr.yarn_orig;
     }
-    tok_embd = &g.t("token_embd.weight");
+    const char* embd_file = std::getenv("FNX_EMBD_GGUF");
+    const char* ple_file = std::getenv("FNX_PLE_GGUF");
+    const bool packed = std::getenv("FNX_Q8_PACK") != nullptr;
+    if (packed) {
+        if (!embd_file || !ple_file) throw std::runtime_error("packed Q8: FNX_EMBD_GGUF and FNX_PLE_GGUF are required");
+        embd_sidecar = std::make_unique<Gguf>(embd_file);
+        ple_sidecar = std::make_unique<Gguf>(ple_file);
+        tok_embd = &embd_sidecar->t("token_embd.weight");
+        ple_table = &ple_sidecar->t("per_layer_token_embd.weight");
+        if (embd_sidecar->tensors().size() != 1 || ple_sidecar->tensors().size() != 1 ||
+            tok_embd->type != T_BF16 || tok_embd->n_dims != 2 || tok_embd->ne[0] != N ||
+            ple_table->type != T_I8 || ple_table->n_dims != 2 || ple_table->ne[0] != 160 ||
+            ple_sidecar->s("strata.ple.format") != "f8_e4m3")
+            throw std::runtime_error("packed Q8: expected original BF16 token and scaled E4M3 PLE sidecars");
+        ple_fp8_scale = (float) ple_sidecar->f("strata.ple.scale");
+        if (!std::isfinite(ple_fp8_scale) || ple_fp8_scale <= 0)
+            throw std::runtime_error("packed Q8: invalid PLE scale");
+    } else {
+        if (embd_file || ple_file) throw std::runtime_error("packed Q8: embedding sidecars require FNX_Q8_PACK");
+        tok_embd = &g.t("token_embd.weight");
+    }
 #if FNX_27B
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("27b: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     vocab = (int) tok_embd->ne[1];
@@ -1365,10 +1385,13 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 #else
-    ple_table = &g.t("per_layer_token_embd.weight");
-    if (tok_embd->type != T_Q8_0) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
-    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0)
+    if (!packed) ple_table = &g.t("per_layer_token_embd.weight");
+    if (tok_embd->type != T_Q8_0 && !packed) throw std::runtime_error("fnx: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
+    if (ple_table->type != T_IQ4_NL && ple_table->type != T_Q8_0 && !packed)
         throw std::runtime_error("fnx: per_layer_token_embd.weight is neither IQ4_NL nor Q8_0 (the host's PLE rows read those)");
+    if (tok_embd->ne[1] <= 0 || tok_embd->ne[1] > INT32_MAX || tok_embd->ne[0] != N ||
+        (packed && (g.t("output.weight").ne[1] != tok_embd->ne[1] || g.t("output.weight").ne[0] != N)))
+        throw std::runtime_error("fnx: token embedding/output geometry mismatch");
     vocab = (int) tok_embd->ne[1];
     // the host gathers rows of these two every window: a row read from the disk costs milliseconds, so keep them in RAM
     {

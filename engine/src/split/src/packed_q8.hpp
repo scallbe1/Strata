@@ -24,17 +24,23 @@ inline PackedQ8Layout packed_q8_layout(std::istream& in, uint64_t file_bytes,
     if (!std::getline(in, line) ||
         (line.rfind("# strata native experts v3:", 0) != 0 && line.rfind("# strata native experts v4:", 0) != 0))
         throw std::runtime_error("packed Q8: expected untransformed native_experts.txt v3/v4");
+    const bool legacy_v3 = line.rfind("# strata native experts v3:", 0) == 0;
     while (std::getline(in, line)) {
         const auto first = line.find_first_not_of(" \t\r");
         if (first == std::string::npos || line[first] == '#') continue;
         std::istringstream row(line);
-        uint64_t l, gu, dn, off, size, g, u, d;
-        if (!(row >> l >> gu >> dn >> off >> size >> g >> u >> d) ||
+        uint64_t l, gu, dn, off, size;
+        if (!(row >> l >> gu >> dn >> off >> size) ||
             l != out.offsets.size() || l >= (uint64_t) layers || gu != 8 || dn != 8 ||
             off != l * experts * blob || size != blob)
             throw std::runtime_error("packed Q8: incompatible role geometry or layer offset");
-        std::string shard, extra;
-        if (row >> shard && row >> extra) throw std::runtime_error("packed Q8: invalid index row");
+        row >> std::ws;
+        if (!row.eof() || !legacy_v3) {
+            uint64_t g, u, d;
+            if (!(row >> g >> u >> d)) throw std::runtime_error("packed Q8: invalid index row");
+            std::string shard, extra;
+            if (row >> shard && row >> extra) throw std::runtime_error("packed Q8: invalid index row");
+        }
         out.offsets.push_back(off);
     }
     if (out.offsets.size() != (size_t) layers || out.total != file_bytes)

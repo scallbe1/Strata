@@ -38,6 +38,7 @@ TypeInfo type_info(uint32_t t) {
         case T_F32: return {1, 4};
         case T_F16: return {1, 2};
         case T_BF16: return {1, 2};
+        case T_I8: return {1, 1};
         case T_Q4_0: return {32, 18};
         case T_Q4_1: return {32, 20};
         case T_Q5_0: return {32, 22};
